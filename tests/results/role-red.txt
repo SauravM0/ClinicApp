@@ -1,3 +1,4 @@
+git commit -m "first commit"
 $ npm run test:integration
 
 > clinic-foundation@0.1.0 test:integration

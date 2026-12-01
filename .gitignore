@@ -1,0 +1,58 @@
+# Local environment files can contain credentials. Keep only safe templates.
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+
+# Machine-specific coding-agent connection settings, not application source.
+/.agents/mcp_config.json
+/.gemini/settings.json
+/hospital-app-research/
+
+# Installed dependencies
+**/node_modules/
+
+# Build output and framework caches
+**/dist/
+**/build/
+**/.next/
+**/.turbo/
+**/.cache/
+**/.vite/
+**/.vitest-cache/
+**/coverage/
+**/*.tsbuildinfo
+
+# Generated test and browser output
+/tests/results/
+**/playwright-report/
+**/test-results/
+**/blob-report/
+
+# Local database files and backups
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.db
+**/*.dump
+**/*.backup
+
+# Private keys and exported certificates
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+
+# Logs and temporary files
+**/*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+**/*.tmp
+**/*.swp
+
+# Operating system files
+**/.DS_Store
+**/Thumbs.db
+**/desktop.ini

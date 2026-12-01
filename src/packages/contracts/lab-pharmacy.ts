@@ -21,6 +21,14 @@ export const pharmacyDispenseInput = z.strictObject({
   patient_address: z.string().trim().min(1).max(240),
   items: z.array(z.strictObject({ sku: z.string().min(1).max(60), quantity: z.number().int().positive().max(9999) })).min(1).max(20),
 });
+export const pharmacyStockReceiptInput = z.strictObject({
+  sku: z.string().trim().min(1).max(60).regex(/^[A-Za-z0-9_-]+$/),
+  batch_no: z.string().trim().min(1).max(80).regex(/^[A-Za-z0-9._/-]+$/),
+  expiry_date: z.iso.date(),
+  mrp_paise: z.number().int().positive().max(100_000_000),
+  purchase_paise: z.number().int().nonnegative().max(100_000_000),
+  quantity: z.number().int().positive().max(100_000),
+});
 export const pharmacyReturnInput = z.strictObject({
   patient_id: z.uuid(),
   batch_id: z.uuid(),

@@ -1,0 +1,12 @@
+import { spawnSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+const [label, ...args] = process.argv.slice(2);
+if (!label || !/^[a-z0-9-]+$/.test(label) || !args.length) throw new Error('Usage: node scripts/check.mjs label <npm args>');
+const cli = resolve(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' } });
+const output = `$ npm ${args.join(' ')}\n${result.stdout ?? ''}${result.stderr ?? ''}\nEXIT_CODE: ${result.status}\n`;
+mkdirSync('../tests/results', { recursive: true });
+writeFileSync(`../tests/results/${label}.txt`, output);
+process.stdout.write(output);
+process.exitCode = result.status ?? 1;

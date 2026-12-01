@@ -15,6 +15,7 @@ import {
   labResultDraftInput,
   labSampleInput,
   pharmacyDispenseInput,
+  pharmacyStockReceiptInput,
   pharmacyReturnInput,
   pharmacyReturnInspectInput,
 } from '../../packages/contracts/lab-pharmacy';
@@ -33,6 +34,17 @@ function key(req: Request) {
   const value = req.header('Idempotency-Key');
   if (!value || !/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new BadRequestException('Idempotency-Key required (1–100 letters, digits, underscores or hyphens)');
   return value;
+}
+const pageParams = (limit?: string,offset?: string) => z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+  offset: z.coerce.number().int().min(0).max(100000).default(0),
+}).parse({ limit,offset });
+function exposePage<T>(res: Response,page: {items:T[];total:number;limit:number;offset:number}) {
+  res.setHeader('X-Total-Count',String(page.total));
+  res.setHeader('X-Limit',String(page.limit));
+  res.setHeader('X-Offset',String(page.offset));
+  if (page.offset+page.items.length<page.total) res.setHeader('X-Next-Offset',String(page.offset+page.items.length));
+  return page.items;
 }
 type PatientRateAction = 'request' | 'verify';
 const patientRateLimits = new Map<string,{ count:number; until:number }>();
@@ -71,9 +83,10 @@ class ClinicController {
   }
   @Post('auth/logout') logout(@Req() req: ScopedRequest) { return this.store.logout(req.scope); }
   @Get('context') context(@Req() req: ScopedRequest) { return this.store.context(req.scope); }
-  @Get('patients') patients(@Req() req: ScopedRequest,@Query('q') q?: string) {
+  @Get('patients') patients(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('q') q?: string,@Query('limit') limit?: string,@Query('offset') offset?: string) {
     const search = typeof q === 'string' && q.trim() ? q.trim().slice(0,80) : undefined;
-    return this.store.patients(req.scope,search);
+    const page = pageParams(limit,offset);
+    return this.store.patients(req.scope,search,page.limit,page.offset).then(result => exposePage(res,result));
   }
   @Post('patients') register(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.register(req.scope,patientInput.parse(body),key(req),req.requestId); }
   @Get('patients/:id') patient(@Req() req: ScopedRequest,@Param('id') id: string) { return this.store.patient(req.scope,z.uuid().parse(id)); }
@@ -85,10 +98,21 @@ class ClinicController {
     return resource;
   }
   @Get('doctors') doctors(@Req() req: ScopedRequest) { return this.store.doctors(req.scope); }
-  @Get('appointments') appointments(@Req() req: ScopedRequest) { return this.store.appointments(req.scope); }
+  @Get('appointments') appointments(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
+    const page=pageParams(limit,offset); return this.store.appointments(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
   @Post('appointments') book(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.book(req.scope,appointmentInput.parse(body),key(req),req.requestId); }
-  @Get('audit') audit(@Req() req: ScopedRequest) { return this.store.audit(req.scope); }
-  @Get('visits') visits(@Req() req: ScopedRequest) { return this.store.visits(req.scope); }
+  @Get('audit') audit(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
+    const page=pageParams(limit,offset); return this.store.audit(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
+  @Get('visits') visits(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string,@Query('q') q?: string,@Query('state') state?: string,@Query('doctor_id') doctorId?: string) {
+    const page=pageParams(limit,offset);
+    const visitState=state === undefined ? undefined : z.enum(['CHECKED_IN','WAITING_DOCTOR','IN_CONSULT','COMPLETED','NO_SHOW']).parse(state);
+    const doctor=z.uuid().optional().parse(doctorId);
+    const search=q?.trim().slice(0,80);
+    return this.store.visits(req.scope,page.limit,page.offset,search,visitState,doctor).then(result=>exposePage(res,result));
+  }
+  @Get('analytics/overview') analyticsOverview(@Req() req: ScopedRequest) { return this.store.analyticsOverview(req.scope); }
   @Get('visits/:id') visit(@Req() req: ScopedRequest,@Param('id') id: string) { return this.store.visitDetail(req.scope,z.uuid().parse(id)); }
   @Post('visits/check-in') checkIn(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.checkIn(req.scope,checkInInput.parse(body),key(req),req.requestId); }
   @Post('visits/:id/transitions') transition(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
@@ -115,7 +139,9 @@ class ClinicController {
     res.send(pdf);
   }
   @Get('billing/services') services(@Req() req: ScopedRequest) { return this.store.services(req.scope); }
-  @Get('invoices') invoices(@Req() req: ScopedRequest) { return this.store.invoices(req.scope); }
+  @Get('invoices') invoices(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
+    const page=pageParams(limit,offset); return this.store.invoices(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
   @Post('invoices') createInvoice(@Req() req: ScopedRequest,@Body() body: unknown) {
     return this.store.createInvoice(req.scope,invoiceInput.parse(body),key(req),req.requestId);
   }
@@ -138,8 +164,9 @@ class ClinicController {
     res.send(xml);
   }
   @Get('lab/catalog') labCatalog(@Req() req: ScopedRequest) { return this.store.labCatalog(req.scope); }
-  @Get('lab/orders') labOrders(@Req() req: ScopedRequest,@Query('patient_id') patientId?: string) {
-    return this.store.labOrders(req.scope,typeof patientId === 'string' ? z.uuid().parse(patientId) : undefined);
+  @Get('lab/orders') labOrders(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('patient_id') patientId?: string,@Query('limit') limit?: string,@Query('offset') offset?: string) {
+    const page=pageParams(limit,offset);
+    return this.store.labOrders(req.scope,typeof patientId === 'string' ? z.uuid().parse(patientId) : undefined,page.limit,page.offset).then(result=>exposePage(res,result));
   }
   @Post('lab/orders') createLabOrder(@Req() req: ScopedRequest,@Body() body: unknown) {
     return this.store.createLabOrder(req.scope,labOrderInput.parse(body),key(req),req.requestId);
@@ -168,6 +195,9 @@ class ClinicController {
   @Get('pharmacy/items') pharmacyItems(@Req() req: ScopedRequest) { return this.store.pharmacyItems(req.scope); }
   @Get('pharmacy/batches') pharmacyBatches(@Req() req: ScopedRequest,@Query('sku') sku?: string) {
     return this.store.pharmacyBatches(req.scope,typeof sku === 'string' && sku.trim() ? sku.trim().slice(0,60) : undefined);
+  }
+  @Post('pharmacy/batches') receivePharmacyStock(@Req() req: ScopedRequest,@Body() body: unknown) {
+    return this.store.receivePharmacyStock(req.scope,pharmacyStockReceiptInput.parse(body),key(req),req.requestId);
   }
   @Post('pharmacy/dispense') dispensePharmacy(@Req() req: ScopedRequest,@Body() body: unknown) {
     return this.store.dispensePharmacy(req.scope,pharmacyDispenseInput.parse(body),key(req),req.requestId);
@@ -272,17 +302,22 @@ export async function createApp() {
   const app = await NestFactory.create(AppModule, { logger: false, bodyParser: false });
   // Preserve the raw bytes so provider webhook HMAC signatures can be verified.
   app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as { rawBody?: Buffer }).rawBody = buf; } }));
-  app.enableCors({ origin: ['http://localhost:3100','http://127.0.0.1:3100'], allowedHeaders:['Content-Type','Authorization','Idempotency-Key','X-Payment-Signature'], methods:['GET','POST','PUT','OPTIONS'] });
+  app.enableCors({ origin: ['http://localhost:3100','http://127.0.0.1:3100'], allowedHeaders:['Content-Type','Authorization','Idempotency-Key','X-Payment-Signature'], exposedHeaders:['X-Total-Count','X-Limit','X-Offset','X-Next-Offset'], methods:['GET','POST','PUT','OPTIONS'] });
   app.useGlobalFilters(new SafeErrors());
   const store = app.get(Store);
   const attempts = new Map<string,{ count:number; until:number }>();
   app.use(async (req: ScopedRequest,res: Response,next: NextFunction) => {
     req.requestId = randomUUID(); res.setHeader('Cache-Control','no-store'); res.setHeader('X-Content-Type-Options','nosniff');
     if (req.method==='POST' && req.path==='/auth/login') {
-      const ip = req.socket.remoteAddress ?? 'unknown'; const now = Date.now();
+      const ip = req.socket.remoteAddress ?? 'unknown'; const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0,200) : 'invalid'; const now = Date.now();
       for (const [k,v] of attempts) if (v.until < now) attempts.delete(k);
-      const record = attempts.get(ip) ?? { count:0,until:now+900000 }; record.count++; attempts.set(ip,record);
-      if (record.count>30 || attempts.size>10000) { res.status(429).json({message:'Too many sign-in attempts'}); return; }
+      const perAccountKey = `${ip}:account:${email}`;
+      const ipKey = `${ip}:network`;
+      const account = attempts.get(perAccountKey) ?? { count:0,until:now+900000 };
+      const network = attempts.get(ipKey) ?? { count:0,until:now+900000 };
+      account.count++; network.count++;
+      attempts.set(perAccountKey,account); attempts.set(ipKey,network);
+      if (account.count>30 || network.count>500 || attempts.size>10000) { res.status(429).json({message:'Too many sign-in attempts'}); return; }
       next(); return;
     }
     if (req.method==='GET' && req.path==='/health') { next(); return; }

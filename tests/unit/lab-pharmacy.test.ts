@@ -3,6 +3,7 @@ import {
   fefoPickBatches,
   labSlaStatus,
   scheduleDispenseGuard,
+  pharmacyStockReceiptInput,
 } from '../../src/packages/contracts/lab-pharmacy';
 
 describe('Lab TAT and pharmacy FEFO contracts', () => {
@@ -32,5 +33,12 @@ describe('Lab TAT and pharmacy FEFO contracts', () => {
     expect(scheduleDispenseGuard('X', true)).toBe('TELECONSULT_SCHEDULE_X_BLOCKED');
     expect(scheduleDispenseGuard('H1', false)).toBe('H1_REGISTER_REQUIRED');
     expect(scheduleDispenseGuard('H', false)).toBe('ALLOWED');
+  });
+
+  it('validates clinic goods-receipt values before any stock mutation', () => {
+    const receipt={sku:'SYN-PARA',batch_no:'B-2026/01',expiry_date:'2028-05-31',mrp_paise:12500,purchase_paise:8000,quantity:24};
+    expect(pharmacyStockReceiptInput.parse(receipt)).toEqual(receipt);
+    expect(()=>pharmacyStockReceiptInput.parse({...receipt,quantity:0})).toThrow();
+    expect(()=>pharmacyStockReceiptInput.parse({...receipt,batch_no:'<script>'})).toThrow();
   });
 });

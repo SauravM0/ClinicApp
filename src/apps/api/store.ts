@@ -16,29 +16,13 @@ import {
   admitInput,
   bedCleanInput,
   bedStayTaxRuleCode,
-  calculateConsolidatedStayDays,
+  calculateBillableDays,
   clinicalDischargeInput,
   ipdBillInput,
   marInput,
   marUpdateInput,
   transferBedInput,
 } from '../../packages/contracts/ipd';
-import {
-  buildCoverageEligibilityRequestBundle,
-  buildNhcxClaimBundle,
-  buildNhcxClaimResponse,
-  buildNhcxPaymentNotice,
-  calculateDoctorTds,
-  dischargeCompleteInput,
-  doctorPayoutInput,
-  ipdAdvanceInput,
-  tpaAdjudicateInput,
-  tpaSettleInput,
-  tpaSubmitInput,
-  validatePackageAllocations,
-  wardIndentInput,
-  wardIndentReturnInput,
-} from '../../packages/contracts/nhcx';
 import { decryptPhi, encryptPhi, envelopeKeyVersion, hmacBlindIndex, openPhi, phiAad, sealPhi, unwrapTenantDek } from './dek';
 import { sendWhatsApp, type WhatsAppLanguage, type WhatsAppTemplateBase } from './whatsapp';
 
@@ -108,6 +92,7 @@ const PERMISSIONS: Record<string, readonly string[]> = {
   LAB_RESULT_VERIFIED: ['doctor'],
   LAB_CRITICAL_ACKNOWLEDGED: ['doctor'],
   PHARMACY_DISPENSED: ['admin', 'pharmacist'],
+  PHARMACY_STOCK_RECEIVED: ['admin', 'pharmacist'],
   PHARMACY_RETURN_CREATED: ['admin', 'pharmacist'],
   PHARMACY_RETURN_INSPECTED: ['admin', 'pharmacist'],
   IPD_ADMITTED: ['reception', 'admin', 'doctor', 'nurse'],
@@ -248,7 +233,7 @@ export class Store {
     const res = await db.query('SELECT t.name AS clinic,b.name AS branch,b.code AS branch_code FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id]);
     return { ...res.rows[0], role: scope.role, user_id: scope.user_id };
   }); }
-  async patients(scope: Scope,q?: string) { return this.transaction(scope,async db => {
+  async patients(scope: Scope,q?: string,limit=100,offset=0) { return this.transaction(scope,async db => {
     const cols = 'id,uhid,name,dob,dob_precision,gender,created_at';
     if (q) {
       let phoneHmacs: string[] | null = null;
@@ -257,20 +242,58 @@ export class Store {
         if (!keyRows.length) throw new ServiceUnavailableException('Tenant DEK is unavailable');
         phoneHmacs = keyRows.map(k => hmacBlindIndex(unwrapTenantDek(scope.tenant_id,k.encrypted_dek),scope.tenant_id,'phone',q));
       }
-      return (await db.query(`SELECT ${cols} FROM patient WHERE name ILIKE $1 ESCAPE '\\' OR uhid ILIKE $1 ESCAPE '\\' OR ($2::text[] IS NOT NULL AND phone_hmac = ANY($2::text[])) ORDER BY created_at DESC,id LIMIT 50`,[likeContains(q),phoneHmacs])).rows;
+      const where = `name ILIKE $1 ESCAPE '\\' OR uhid ILIKE $1 ESCAPE '\\' OR ($2::text[] IS NOT NULL AND phone_hmac = ANY($2::text[]))`;
+      const total = Number((await db.query(`SELECT count(*)::int AS total FROM patient WHERE ${where}`,[likeContains(q),phoneHmacs])).rows[0].total);
+      const rows = (await db.query(`SELECT ${cols} FROM patient WHERE ${where} ORDER BY created_at DESC,id LIMIT $3 OFFSET $4`,[likeContains(q),phoneHmacs,limit,offset])).rows;
+      return { items: rows, total, limit, offset };
     }
-    return (await db.query(`SELECT ${cols} FROM patient ORDER BY created_at DESC,id LIMIT 100`)).rows;
+    const total = Number((await db.query('SELECT count(*)::int AS total FROM patient')).rows[0].total);
+    const rows = (await db.query(`SELECT ${cols} FROM patient ORDER BY created_at DESC,id LIMIT $1 OFFSET $2`,[limit,offset])).rows;
+    return { items: rows, total, limit, offset };
   }); }
   async patient(scope: Scope,id: string) { return this.transaction(scope,async db => {
     const r = await db.query('SELECT * FROM patient WHERE id=$1',[id]);
     if (!r.rowCount) throw new NotFoundException();
     return this.decryptPatientPii(db,scope.tenant_id,r.rows[0]);
   }); }
-  async doctors(scope: Scope) { return this.transaction(scope,async db => (await db.query(`SELECT u.id,u.display_name FROM membership m JOIN staff_user u ON u.id=m.user_id
+  async doctors(scope: Scope) { return this.transaction(scope,async db => (await db.query(`SELECT u.id,u.display_name,u.reg_no FROM membership m JOIN staff_user u ON u.id=m.user_id
     WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.role='doctor' AND u.active ORDER BY u.display_name`,[scope.tenant_id,scope.branch_id])).rows); }
-  async appointments(scope: Scope) { return this.transaction(scope,async db => (await db.query(`SELECT a.*,p.name AS patient_name,u.display_name AS doctor_name
-    FROM appointment a JOIN patient p ON p.id=a.patient_id JOIN staff_user u ON u.id=a.doctor_id ORDER BY a.starts_at DESC,a.id LIMIT 100`)).rows); }
-  async audit(scope: Scope) { return this.transaction(scope,async db => (await db.query('SELECT * FROM audit_event ORDER BY occurred_at DESC,id LIMIT 100')).rows); }
+  async appointments(scope: Scope,limit=100,offset=0) { return this.transaction(scope,async db => {
+    const total = Number((await db.query('SELECT count(*)::int AS total FROM appointment')).rows[0].total);
+    const items = (await db.query(`SELECT a.*,p.name AS patient_name,u.display_name AS doctor_name
+      FROM appointment a JOIN patient p ON p.id=a.patient_id JOIN staff_user u ON u.id=a.doctor_id
+      ORDER BY a.starts_at DESC,a.id LIMIT $1 OFFSET $2`,[limit,offset])).rows;
+    return { items,total,limit,offset };
+  }); }
+  async audit(scope: Scope,limit=100,offset=0) { return this.transaction(scope,async db => {
+    const total = Number((await db.query('SELECT count(*)::int AS total FROM audit_event')).rows[0].total);
+    const items = (await db.query('SELECT * FROM audit_event ORDER BY occurred_at DESC,id LIMIT $1 OFFSET $2',[limit,offset])).rows;
+    return { items,total,limit,offset };
+  }); }
+  async receivePharmacyStock(scope: Scope,input: z.infer<typeof labOrderImport.pharmacyStockReceiptInput>,key: string,requestId: string) {
+    return this.mutate(scope,'PHARMACY_STOCK_RECEIVED',key,input,requestId,async db => {
+      const today=(await db.query("SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date AS d")).rows[0].d as string;
+      if (input.expiry_date <= today) throw new UnprocessableEntityException('Expired or same-day-expiry stock cannot be received');
+      const item = (await db.query('SELECT id FROM pharmacy_item WHERE tenant_id=$1 AND sku=$2 AND active',[scope.tenant_id,input.sku])).rows[0] as {id:string}|undefined;
+      if (!item) throw new NotFoundException('Active pharmacy SKU not found');
+      await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`receipt:${scope.tenant_id}:${scope.branch_id}:${item.id}:${input.batch_no}`]);
+      let batch = (await db.query(`SELECT * FROM pharmacy_batch WHERE tenant_id=$1 AND branch_id=$2 AND item_id=$3 AND batch_no=$4 FOR UPDATE`,
+        [scope.tenant_id,scope.branch_id,item.id,input.batch_no])).rows[0] as {id:string;expiry_date:string;mrp_paise:number;purchase_paise:number;qty_on_hand:number}|undefined;
+      if (batch && (String(batch.expiry_date).slice(0,10)!==input.expiry_date || Number(batch.mrp_paise)!==input.mrp_paise || Number(batch.purchase_paise)!==input.purchase_paise)) {
+        throw new ConflictException('Batch already exists with different expiry or cost details');
+      }
+      if (batch) {
+        batch = (await db.query(`UPDATE pharmacy_batch SET qty_on_hand=qty_on_hand+$1 WHERE tenant_id=$2 AND id=$3 RETURNING *`,[input.quantity,scope.tenant_id,batch.id])).rows[0];
+      } else {
+        batch = (await db.query(`INSERT INTO pharmacy_batch(id,tenant_id,branch_id,item_id,batch_no,expiry_date,mrp_paise,purchase_paise,qty_on_hand)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,[randomUUID(),scope.tenant_id,scope.branch_id,item.id,input.batch_no,input.expiry_date,input.mrp_paise,input.purchase_paise,input.quantity])).rows[0];
+      }
+      if (!batch) throw new Error('Stock receipt did not persist a batch');
+      await db.query(`INSERT INTO stock_ledger(id,tenant_id,branch_id,batch_id,delta_qty,reason,ref_id) VALUES($1,$2,$3,$4,$5,'RECEIPT',$6)`,
+        [randomUUID(),scope.tenant_id,scope.branch_id,batch.id,input.quantity,batch.id]);
+      return batch;
+    });
+  }
   private async mutate<T>(scope: Scope,operation: string,key: string,payload: unknown,requestId: string,fn: (db: PoolClient) => Promise<T & {id: string}>) {
     return this.transaction(scope,async db => {
       const current = (await db.query('SELECT role FROM membership WHERE tenant_id=$1 AND branch_id=$2 AND user_id=$3',[scope.tenant_id,scope.branch_id,scope.user_id])).rows[0];
@@ -325,10 +348,28 @@ export class Store {
         [randomUUID(),scope.tenant_id,scope.branch_id,input.patientId,input.doctorId,input.startsAt,input.endsAt])).rows[0];
     });
   }
-  async visits(scope: Scope) { return this.transaction(scope,async db => (await db.query(`SELECT v.id,v.patient_id,v.token_no,v.state,v.version,v.service_date,v.doctor_id,
-    p.name AS patient_name,p.uhid,d.display_name AS doctor_name FROM visit v JOIN patient p ON p.id=v.patient_id
-    LEFT JOIN staff_user d ON d.id=v.doctor_id WHERE v.service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date
-    ORDER BY v.token_no,v.id`)).rows); }
+  async visits(scope: Scope,limit=100,offset=0,q?:string,state?:string,doctorId?:string) { return this.transaction(scope,async db => {
+    const filter=q ? likeContains(q) : '';
+    const where="service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date AND ($1::text='' OR p.name ILIKE $1 ESCAPE '\\' OR p.uhid ILIKE $1 ESCAPE '\\') AND ($2::text IS NULL OR state=$2) AND ($3::uuid IS NULL OR doctor_id=$3)";
+    const args=[filter,state ?? null,doctorId ?? null];
+    const total=Number((await db.query(`SELECT count(*)::int AS total FROM visit v JOIN patient p ON p.id=v.patient_id WHERE ${where}`,args)).rows[0].total);
+    const items=(await db.query(`SELECT v.id,v.patient_id,v.token_no,v.state,v.version,v.service_date,v.doctor_id,
+      p.name AS patient_name,p.uhid,d.display_name AS doctor_name FROM visit v JOIN patient p ON p.id=v.patient_id
+      LEFT JOIN staff_user d ON d.id=v.doctor_id WHERE ${where}
+      ORDER BY v.token_no,v.id LIMIT $4 OFFSET $5`,[...args,limit,offset])).rows;
+    return {items,total,limit,offset};
+  }); }
+  async analyticsOverview(scope: Scope) { return this.transaction(scope,async db => {
+    const [patients,visits,appointments,labs,invoices]=await Promise.all([
+      db.query('SELECT count(*)::int AS total FROM patient'),
+      db.query("SELECT count(*)::int AS total FROM visit WHERE service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date"),
+      db.query("SELECT count(*)::int AS total FROM appointment WHERE starts_at >= date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND starts_at < (date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day') AT TIME ZONE 'Asia/Kolkata' AND status='BOOKED'"),
+      db.query("SELECT count(*)::int AS total FROM lab_order WHERE created_at >= date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND created_at < (date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day') AT TIME ZONE 'Asia/Kolkata'"),
+      db.query("SELECT count(*) FILTER (WHERE status<>'VOIDED')::int AS total,COALESCE(sum(total_paise) FILTER (WHERE status IN ('FINALIZED','PARTIALLY_PAID','PAID')),0)::bigint AS billed_paise,COALESCE(sum(paid_paise) FILTER (WHERE status IN ('PARTIALLY_PAID','PAID')),0)::bigint AS collected_paise FROM invoice"),
+    ]);
+    return {patients:patients.rows[0].total,visits_today:visits.rows[0].total,appointments_today:appointments.rows[0].total,lab_orders_today:labs.rows[0].total,
+      invoices:invoices.rows[0].total,billed_paise:Number(invoices.rows[0].billed_paise),collected_paise:Number(invoices.rows[0].collected_paise)};
+  }); }
   async visitDetail(scope: Scope,visitId: string) { return this.transaction(scope,async db => {
     const visit = (await db.query(`SELECT v.*,p.name AS patient_name,p.uhid,d.display_name AS doctor_name FROM visit v
       JOIN patient p ON p.id=v.patient_id LEFT JOIN staff_user d ON d.id=v.doctor_id WHERE v.id=$1`,[visitId])).rows[0];
@@ -511,11 +552,14 @@ export class Store {
   }
   async services(scope: Scope) { return this.transaction(scope,async db => (await db.query(
     'SELECT code,description,tax_rule_code,default_price_paise FROM service_catalog WHERE active ORDER BY code')).rows); }
-  async invoices(scope: Scope) { return this.transaction(scope,async db => (await db.query(
-    `SELECT i.id,i.visit_id,i.admission_id,i.invoice_type,i.status,i.invoice_no,i.subtotal_paise,i.tax_paise,i.total_paise,i.paid_paise,i.version,i.created_at,i.finalized_at,
+  async invoices(scope: Scope,limit=100,offset=0) { return this.transaction(scope,async db => {
+    const total=Number((await db.query('SELECT count(*)::int AS total FROM invoice')).rows[0].total);
+    const items=(await db.query(`SELECT i.id,i.visit_id,i.admission_id,i.invoice_type,i.status,i.invoice_no,i.subtotal_paise,i.tax_paise,i.total_paise,i.paid_paise,i.version,i.created_at,i.finalized_at,
        p.name AS patient_name,p.uhid,v.token_no
      FROM invoice i JOIN patient p ON p.id=i.patient_id LEFT JOIN visit v ON v.id=i.visit_id
-     ORDER BY i.created_at DESC,i.id LIMIT 100`)).rows); }
+     ORDER BY i.created_at DESC,i.id LIMIT $1 OFFSET $2`,[limit,offset])).rows;
+    return {items,total,limit,offset};
+  }); }
   private async settleAdmissionIfPaid(db: PoolClient,tenantId: string,invoice: { admission_id?: string | null; invoice_type?: string },nextStatus: string) {
     if (nextStatus !== 'PAID' || !invoice.admission_id || invoice.invoice_type !== 'IPD') return;
     const adm = (await db.query(`SELECT id,current_bed_id,status,clinically_discharged_at FROM admission
@@ -701,14 +745,15 @@ export class Store {
     return this.transaction(scope,async db => (await db.query(`SELECT id,code,loinc_code,name,sample_type,tat_target_minutes,critical_low,critical_high,unit,ref_range_text
       FROM lab_test_catalog WHERE active ORDER BY code`)).rows);
   }
-  async labOrders(scope: Scope,patientId?: string) {
+  async labOrders(scope: Scope,patientId?: string,limit=100,offset=0) {
     return this.transaction(scope,async db => {
+      const total=Number((await db.query('SELECT count(*)::int AS total FROM lab_order WHERE ($1::uuid IS NULL OR patient_id=$1)',[patientId ?? null])).rows[0].total);
       const rows = (await db.query(`SELECT o.*,c.name AS test_name,c.unit,c.tat_target_minutes,c.critical_low,c.critical_high,p.name AS patient_name,
           r.id AS result_id,r.status AS result_status,r.result_value,r.result_text,r.is_critical
         FROM lab_order o JOIN lab_test_catalog c ON c.tenant_id=o.tenant_id AND c.code=o.test_code
         JOIN patient p ON p.tenant_id=o.tenant_id AND p.id=o.patient_id
         LEFT JOIN lab_result r ON r.tenant_id=o.tenant_id AND r.order_id=o.id
-        WHERE ($1::uuid IS NULL OR o.patient_id=$1) ORDER BY o.created_at DESC,o.id LIMIT 100`,[patientId ?? null])).rows;
+        WHERE ($1::uuid IS NULL OR o.patient_id=$1) ORDER BY o.created_at DESC,o.id LIMIT $2 OFFSET $3`,[patientId ?? null,limit,offset])).rows;
       const current = (await db.query('SELECT now() AS moment')).rows[0].moment as Date;
       const out = [];
       for (const row of rows) {
@@ -719,7 +764,7 @@ export class Store {
             : labSlaStatus(new Date(row.collected_at).toISOString(),row.tat_target_minutes,new Date(current).toISOString()),
         });
       }
-      return out;
+      return {items:out,total,limit,offset};
     });
   }
   async createLabOrder(scope: Scope,input: z.infer<typeof labOrderImport.labOrderInput>,key: string,requestId: string) {

@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: clinic
+      POSTGRES_USER: clinic_owner
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?Run node backend/scripts/init-env.mjs then use --env-file backend/.env}
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - clinic_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic_owner -d clinic"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: backend/.env
+    environment:
+      DATABASE_ADMIN_URL: postgresql://clinic_owner:${DB_OWNER_PASSWORD}@postgres:5432/clinic
+      DATABASE_URL: postgresql://clinic_app:${DB_APP_PASSWORD}@postgres:5432/clinic
+    command: ["npm", "run", "setup"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: backend/.env
+    environment:
+      DATABASE_ADMIN_URL: postgresql://clinic_owner:${DB_OWNER_PASSWORD}@postgres:5432/clinic
+      DATABASE_URL: postgresql://clinic_app:${DB_APP_PASSWORD}@postgres:5432/clinic
+      API_HOST: 0.0.0.0
+      API_PORT: 4100
+    command: ["npm", "run", "start:api"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:4100:4100"
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: backend/.env
+    environment:
+      DATABASE_ADMIN_URL: postgresql://clinic_owner:${DB_OWNER_PASSWORD}@postgres:5432/clinic
+      DATABASE_URL: postgresql://clinic_app:${DB_APP_PASSWORD}@postgres:5432/clinic
+      API_HOST: 0.0.0.0
+    command: ["npm", "run", "worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  clinic_pg:
