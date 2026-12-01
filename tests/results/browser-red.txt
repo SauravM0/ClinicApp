@@ -1,0 +1,44 @@
+$ npm run test:browser
+
+> clinic-foundation@0.1.0 test:browser
+> playwright test
+
+
+Running 1 test using 1 worker
+
+  ✘  1 ..\tests\browser\clinic.spec.ts:4:1 › registration retry after a lost response remains one patient, then booking and audit work (6.5s)
+
+
+  1) ..\tests\browser\clinic.spec.ts:4:1 › registration retry after a lost response remains one patient, then booking and audit work 
+
+    Error: expect(locator).toHaveCount(expected) failed
+
+    Locator:  getByLabel('Patient', { exact: true }).locator('option').filter({ hasText: 'Browser synthetic 1795965904087' })
+    Expected: 1
+    Received: 0
+    Timeout:  5000ms
+
+    Call log:
+      - Expect "toHaveCount" getByLabel('Patient', { exact: true }).locator('option').filter({ hasText: 'Browser synthetic 1795965904087' }) with timeout 5000ms
+      - waiting for getByLabel('Patient', { exact: true }).locator('option').filter({ hasText: 'Browser synthetic 1795965904087' })
+        14 × locator resolved to 0 elements
+           - unexpected value "0"
+
+
+      19 |   await page.getByRole('button',{name:'Register patient',exact:true}).click();
+      20 |   await expect(page.getByRole('status')).toContainText('Registered');
+    > 21 |   await expect(page.getByLabel('Patient',{exact:true}).locator('option').filter({hasText:name})).toHaveCount(1);
+         |                                                                                                  ^
+      22 |   await page.getByLabel('Doctor',{exact:true}).selectOption({label:'Dr. Synthetic Alpha'});
+      23 |   const minute = Math.floor(Date.now()/60000)%1440;
+      24 |   const start = `2028-05-01T${String(Math.floor(minute/60)).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}`;
+        at C:\Users\Alexa\Desktop\Clinic APP\tests\browser\clinic.spec.ts:21:98
+
+    Error Context: ..\tests\results\browser-artifacts\clinic-registration-retry--3b5a8-then-booking-and-audit-work\error-context.md
+
+  1 failed
+    ..\tests\browser\clinic.spec.ts:4:1 › registration retry after a lost response remains one patient, then booking and audit work 
+(node:19880) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+EXIT_CODE: 1

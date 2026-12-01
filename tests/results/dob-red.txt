@@ -1,0 +1,39 @@
+$ npm run test:integration
+
+> clinic-foundation@0.1.0 test:integration
+> node scripts/setup.mjs --test && vitest run ../tests/integration
+
+Migrated and seeded clinic_test (isolated fixtures reset).
+
+ RUN  v5.1.2 C:/Users/Alexa/Desktop/Clinic APP/src
+
+ ❯ ../tests/integration/foundation.test.ts (14 tests | 1 failed) 945ms
+   ❯ real PostgreSQL HTTP foundation (14)
+     × preserves calendar DOB across database storage, replay and FHIR export in India timezone 32ms
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 13 passed (14)
+   Start at  20:54:07
+   Duration  2.04s (tests 51%, import 42%, transform 7%)
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > preserves calendar DOB across database storage, replay and FHIR export in India timezone
+AssertionError: expected '1999-12-31T18:30:00.000Z' to be '2000-01-01' // Object.is equality
+
+Expected: "2000-01-01"
+Received: "1999-12-31T18:30:00.000Z"
+
+ ❯ ../tests/integration/foundation.test.ts:65:30
+     63|     const input = { name: 'DOB regression', dob: '2000-01-01' };
+     64|     const created = await request('/patients',tokenA,input,'dob-regres…
+     65|     expect(created.body.dob).toBe('2000-01-01');
+       |                              ^
+     66|     const replay = await request('/patients',tokenA,input,'dob-regress…
+     67|     expect(replay.body.dob).toBe('2000-01-01');
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+EXIT_CODE: 1

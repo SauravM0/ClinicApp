@@ -1,0 +1,37 @@
+# Sprint 3 QA & Clinical Audit (`qa/sprint-3-review.md`)
+
+> **Auditor & Dual Builder:** Antigravity | **Cycle:** Sprint 3 Cycle 1 (`010`–`012`, `dek.ts`, `abdm.ts`, `ipd.ts`, `store.ts`, `app.ts`, `page.tsx`) | **Date:** 2026-11-30
+
+## 1. Sprint 2 Cycle 3 Bug Closure Audit (`S2C3-BUG-01..04`)
+
+| ID | Status | Verified Implementation |
+|---|---|---|
+| **S2C3-BUG-01** | **CLOSED** | `src/db/010-s2c3-fixes-and-pii-dek.sql:5-9` drops `invoice_visit_once` and creates `invoice_visit_type_once` (`('OPD','IPD')`); `src/apps/api/store.ts:510,823-830` isolates `'OPD'` vs `'PHARMACY'` invoices so finalized OPD consult bills never block pharmacy dispensing. |
+| **S2C3-BUG-02** | **PARTIALLY CLOSED** | `010:12-40` adds `fidelius_private_key_encrypted` (plaintext `SELECT` revoked from `clinic_app`), `phone_cipher`/`phone_hmac`/`abha_cipher`/`abha_hmac`/`pii_key_version`; `dek.ts:15-98,128-144` adds `v2.<kv>`, `phiAad()`, `TENANT_KEK_PREVIOUS`, fail-closed `openPhi`, `hmacBlindIndex()`; `init-env.mjs:9` seeds `TENANT_KEK_MASTER`. Two residuals filed as `S3C1-BUG-04` below. |
+| **S2C3-BUG-03** | **CLOSED** | `010:43-67` enforces `OLD.status <> 'QUARANTINED'` + inspector role in `return_quarantine_before_update()`; `app.ts:175-186` & `store.ts:840-874` expose `GET/POST /pharmacy/returns`, `POST /pharmacy/returns/:id/inspect`, and `GET /pharmacy/schedule-h1` with UI + Playwright E2E coverage. |
+| **S2C3-BUG-04** | **CLOSED** | `src/packages/contracts/abdm.ts:49,67-69,118-144` omits synthetic `MedicationRequest` and `Medications` section when `medications` is empty, and omits empty `dosageInstruction`. |
+
+## 2. Observed Test & Build Verification (Sprint 3 Cycle 1)
+
+| Command (`src/`) | Scope | Observed Output & Count | Exit Code |
+|---|---|---|---|
+| `npm run test:unit` | All unit suites (10 files) | **PASS (`36/36`)** — includes `ipd.test.ts` (7), `fidelius-crypto.test.ts` (3), `tenant-dek.test.ts` (2), `abdm-fidelius-envelope.test.ts` (1) | `0` |
+| `npm run test:integration` | Real PG `clinic_test` (`NOBYPASSRLS`, 8 files) | **PASS (`67/67`)** — includes `sprint3-ipd-and-fixes.test.ts` (4/4), `billing.test.ts` (13/13), `o05-lab-pharmacy-api.test.ts` (5/5), `s2c2-qa-fixes.test.ts` (8/8) | `0` |
+| `npm test` | Combined unit + integration (18 files) | **PASS (`103/103`)** (`Duration 28.32s`) | `0` |
+| `npm run test:browser` | Playwright Chromium (`4` specs + screenshots) | **PASS (`4/4`, `26.0s`)** — includes IPD admit/transfer/nurse clean+MAR/clinical discharge/GST bill/settlement + pharmacy return approve (`tests/results/ipd-*.png`, `pharmacy-returns-desktop.png`) | `0` |
+| `npm run lint` | ESLint across `src/` & `tests/` (`--max-warnings 0`) | **PASS (0 warnings)** | `0` |
+| `npm run build:api` | TypeScript compilation (`tsc -p tsconfig.json`) | **PASS** | `0` |
+| `npm run build:web` | Next.js 16.4.6 production Turbopack build | **PASS (3/3 static pages)** | `0` |
+| `npm run licenses` | SPDX check (`check-licenses.mjs`) | **PASS (`292` packages, 0 GPL/AGPL)** | `0` |
+
+*Note on Windows sandbox execution:* `vitest` (`.vite-temp`), `next build` (`.next\trace`), `tsc` overwriting `dist/`, and Playwright `.last-run.json` required unsandboxed execution on Windows due to sandbox filesystem ACLs; `setup.mjs --test`, `lint`, `licenses`, and `tsc --noEmit` ran inside sandbox (`exit 0`).
+
+## 3. Clinical QA & Security Findings (Fix First in Sprint 3 Cycle 2 / `O-07`)
+
+| ID | Severity | Location | Verified Gap & Clinical/GST/Security Impact | Required Cycle 2 (`O-07`) Fix |
+|---|---|---|---|---|
+| **S3C1-BUG-01** | **CRITICAL** | `011-ipd-wards-and-gst.sql:151-175`, `setup.mjs:108`, `store.ts:776-838,1233-1321`, `app.ts` | **`ward_indent` & IPD composite GST unimplemented.** `ward_indent` table & `IPD_PHARMA_COMPOSITE` (`0%` exempt) exist in DB/seed, but no HTTP API, FEFO stock deduction, return-credit workflow, UI, or `billAdmission` integration exists. Clinicians cannot issue ward stock without using OPD `/pharmacy/dispense` (which demands `visit_id` and wrongly applies 5% retail GST). | Expose `GET/POST /ipd/admissions/:id/indents`, FEFO issue (`stock_ledger`), partial return (`returned_qty`), and clear; block `clinicalDischarge` with `409` if unreturned/un-cleared indents remain; include net issued ward consumables in `billAdmission` under `IPD_PHARMA_COMPOSITE` (`0%`). |
+| **S3C1-BUG-02** | **CRITICAL** | `011:53,74`, `store.ts:492-505,536-547,1233-1321`, `billing.ts:19` | **IPD settlement & cashless NHCX/TPA deadlock.** `settleAdmissionIfPaid()` fires *only* when `invoice.status='PAID'` AND `adm.status='CLINICALLY_DISCHARGED'`. Breaks: (1) NHCX cashless path (`CLINICALLY_DISCHARGED -> TPA_PENDING -> BILL_SETTLED -> DISCHARGED` lacks API, and `admission_bed_active` index `011:74` excludes `'TPA_PENDING','BILL_SETTLED'`); (2) pre-paid `ADMITTED` stays remain stuck after clinical discharge; (3) `₹0` net-payable bills cannot settle (`cashPaymentInput` rejects `< 1` paise). | Add `'TPA_PENDING','BILL_SETTLED'` to `admission_bed_active` & `ipdBeds`; implement `POST /ipd/admissions/:id/tpa-submit`, NHCX/TPA pre-auth/claim transitions (`BILL_SETTLED`), explicit discharge completion, auto-settle on `clinicalDischarge` if IPD bill already settled, and ₹0/advance-covered settlement. |
+| **S3C1-BUG-03** | **HIGH** | `store.ts:875-893,1252-1321`, `tally.ts:39-75`, `setup.mjs:109` | **Tally XML, PROVISIONAL, & TDS Sec 194J misclassification.** (1) `tallyExport` (`store.ts:880`) checks `NOT IN ('DRAFT','VOIDED')` without explicitly excluding `'PROVISIONAL'`; (2) `tally.ts:71` labels all revenue `"Consolidated OPD sales"` and lacks IPD Advance Deposits/Adjustments; (3) `setup.mjs:109` puts `TDS_194J_PRO` (`rate_bps=1000`) inside `tax_rule`, causing `lineTotals` & `tally.ts` to count 10% TDS withholding as Output GST; (4) `billAdmission` allows billing `DISCHARGED` admissions if unbilled. | Exclude `'PROVISIONAL'` explicitly in `tallyExport`; separate OPD/IPD/Advance vouchers in `tally.ts`; remove `TDS_194J_PRO` from Output GST `tax_rule` into dedicated withholding/doctor-payout accounting; reject `billAdmission` when `status IN ('DISCHARGED','CANCELLED')` unless no finalized bill exists or block post-discharge new bills, and offset linked IPD advance deposits on `FINAL` bill. |
+| **S3C1-BUG-04** | **HIGH** | `store.ts:227-233`, `setup.mjs:68` | **Multi-version DEK `patients(q)` search gap + `v1` Fidelius seed.** `patients(scope, q)` computes `phone_hmac` using only the latest active DEK, unlike `requestPatientOtp` (`store.ts:926-930`) which uses `patient.pii_key_version` — rotating DEK to `v2` breaks phone search for `v1` patients. Also `setup.mjs:68` still seals `fidelius_private_key_encrypted` with `sealV1` (`tenantId` AAD) instead of `v2` `phiAad`. | Query all `tenant_key` versions for `scope.tenant_id` in `patients(scope, q)`, compute candidate `phone_hmac` per DEK (`ANY($2::text[])`), and upgrade `setup.mjs:68` to `v2` with `phiAad(t[0],'tenant_key','1','fidelius_private_key',1)`. |
+| **S3C1-BUG-05** | **MEDIUM** | `src/packages/contracts/ipd.ts:95-104`, `store.ts:1276-1291` | **Same-IST-day bed transfer double-bills room tariff.** `calculateBillableDays` floors every stay segment at `>= 1` day, so a same-day transfer (`GENERAL` -> `ICU` 4 hours later) bills 2 full room-days instead of 1 calendar day. | Enforce same-IST-day overlap rule in `ipd.ts` + `billAdmission` (bill single highest-tariff segment on same calendar date rather than charging two full days). |

@@ -1,0 +1,291 @@
+$ npm run test:integration
+
+> clinic-foundation@0.1.0 test:integration
+> vitest run ../tests/integration
+
+
+ RUN  v5.1.2 C:/Users/Alexa/Desktop/Clinic APP/src
+
+ ❯ ../tests/integration/foundation.test.ts (13 tests | 13 failed) 395ms
+   ❯ real PostgreSQL HTTP foundation (13)
+     × rejects missing authentication 37ms
+     × authenticates only real credentials and authorized branch memberships 22ms
+     × registers a patient without DOB, phone or ABHA and writes audit atomically 4ms
+     × replays registration exactly once and rejects a changed-payload replay 7ms
+     × keeps tenant data invisible and refuses caller-selected scope 7ms
+     × exports basic FHIR Patient without asserting unvalidated profile conformance 5ms
+     × lists only doctors authorized for the session branch 3ms
+     × rejects missing idempotency keys and invalid appointment intervals 6ms
+     × serializes concurrent overlapping bookings and preserves adjacent slots 7ms
+     × keeps branch appointments/audit scoped and denies cross-tenant patient references 3ms
+     × uses a non-owner NOBYPASSRLS runtime and missing scope sees no patient rows 27ms
+     × prevents audit mutation even for an authenticated runtime role 14ms
+     × revokes an opaque session on logout 3ms
+
+ Test Files  1 failed (1)
+      Tests  13 failed (13)
+   Start at  20:46:42
+   Duration  1.40s (import 61%, tests 33%, transform 6%)
+
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 13 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > rejects missing authentication
+AssertionError: expected 404 to be 401 // Object.is equality
+
+- Expected
++ Received
+
+- 401
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:24:98
+     22|
+     23| describe('real PostgreSQL HTTP foundation', () => {
+     24|   it('rejects missing authentication', async () => { expect((await req…
+       |                                                                                                  ^
+     25|   it('authenticates only real credentials and authorized branch member…
+     26|     expect((await request('/auth/login', undefined, { email: 'receptio…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > authenticates only real credentials and authorized branch memberships
+AssertionError: expected 404 to be 401 // Object.is equality
+
+- Expected
++ Received
+
+- 401
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:26:134
+     24|   it('rejects missing authentication', async () => { expect((await req…
+     25|   it('authenticates only real credentials and authorized branch member…
+     26|     expect((await request('/auth/login', undefined, { email: 'receptio…
+       |                                                                                                                                      ^
+     27|     expect((await request('/auth/login', undefined, { email: 'receptio…
+     28|     const login = async (email: string, branchCode: string) => request…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > registers a patient without DOB, phone or ABHA and writes audit atomically
+AssertionError: expected 404 to be 201 // Object.is equality
+
+- Expected
++ Received
+
+- 201
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:35:24
+     33|   it('registers a patient without DOB, phone or ABHA and writes audit …
+     34|     const res = await request('/patients', tokenA, { name: 'Synthetic …
+     35|     expect(res.status).toBe(201); patientId = res.body.id;
+       |                        ^
+     36|     expect(res.body.uhid).toMatch(/^ALPHA-\d{2}-\d{7}$/);
+     37|     expect(res.body.abha_verified).toBe(false); expect(res.body.dob).t…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > replays registration exactly once and rejects a changed-payload replay
+AssertionError: expected 404 to be 409 // Object.is equality
+
+- Expected
++ Received
+
+- 409
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:43:95
+     41|     const replay = await request('/patients', tokenA, { name: 'Synthet…
+     42|     expect(replay.body.id).toBe(patientId);
+     43|     expect((await request('/patients', tokenA, { name: 'Different' }, …
+       |                                                                                               ^
+     44|     const audit = await request('/audit', tokenA); expect(audit.body.f…
+     45|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > keeps tenant data invisible and refuses caller-selected scope
+AssertionError: expected { …(3) } to deeply equal []
+
+- Expected:
+[]
+
++ Received:
+{
+  "error": "Not Found",
+  "message": "Cannot GET /patients",
+  "statusCode": 404,
+}
+
+ ❯ ../tests/integration/foundation.test.ts:48:55
+     46|   it('keeps tenant data invisible and refuses caller-selected scope', …
+     47|     expect((await request(`/patients/${patientId}`, tokenB)).status).t…
+     48|     expect((await request('/patients', tokenB)).body).toEqual([]);
+       |                                                       ^
+     49|     expect((await request('/patients', tokenA, { name: 'Forged', tenan…
+     50|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > exports basic FHIR Patient without asserting unvalidated profile conformance
+AssertionError: expected undefined to be 'Patient' // Object.is equality
+
+- Expected:
+"Patient"
+
++ Received:
+undefined
+
+ ❯ ../tests/integration/foundation.test.ts:53:35
+     51|   it('exports basic FHIR Patient without asserting unvalidated profile…
+     52|     const res = await request(`/patients/${patientId}/fhir`, tokenA);
+     53|     expect(res.body.resourceType).toBe('Patient'); expect(res.body.nam…
+       |                                   ^
+     54|     expect(res.body.meta?.profile).toBeUndefined();
+     55|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > lists only doctors authorized for the session branch
+AssertionError: expected 404 to be 200 // Object.is equality
+
+- Expected
++ Received
+
+- 200
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:57:71
+     55|   });
+     56|   it('lists only doctors authorized for the session branch', async () …
+     57|     const res = await request('/doctors', tokenA); expect(res.status).…
+       |                                                                       ^
+     58|   });
+     59|   it('rejects missing idempotency keys and invalid appointment interva…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > rejects missing idempotency keys and invalid appointment intervals
+AssertionError: expected 404 to be 400 // Object.is equality
+
+- Expected
++ Received
+
+- 400
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:60:77
+     58|   });
+     59|   it('rejects missing idempotency keys and invalid appointment interva…
+     60|     expect((await request('/patients', tokenA, { name: 'No key' })).st…
+       |                                                                             ^
+     61|     expect((await request('/appointments', tokenA, { patientId, doctor…
+     62|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[8/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > serializes concurrent overlapping bookings and preserves adjacent slots
+AssertionError: expected [ 404, 404 ] to deeply equal [ 201, 409 ]
+
+- Expected
++ Received
+
+  [
+-   201,
+-   409,
++   404,
++   404,
+  ]
+
+ ❯ ../tests/integration/foundation.test.ts:66:47
+     64|     const booking = { patientId, doctorId, startsAt: '2027-01-02T09:00…
+     65|     const results = await Promise.all([request('/appointments', tokenA…
+     66|     expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+       |                                               ^
+     67|     const adjacent = await request('/appointments', tokenA, { ...booki…
+     68|     const replay = await request('/appointments', tokenA, { ...booking…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[9/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > keeps branch appointments/audit scoped and denies cross-tenant patient references
+AssertionError: expected { …(3) } to deeply equal []
+
+- Expected:
+[]
+
++ Received:
+{
+  "error": "Not Found",
+  "message": "Cannot GET /appointments",
+  "statusCode": 404,
+}
+
+ ❯ ../tests/integration/foundation.test.ts:71:60
+     69|   });
+     70|   it('keeps branch appointments/audit scoped and denies cross-tenant p…
+     71|     expect((await request('/appointments', tokenA2)).body).toEqual([]);
+       |                                                            ^
+     72|     expect((await request('/audit', tokenA2)).body).toEqual([]);
+     73|     const bDoctor = (await request('/doctors', tokenB)).body[0].id;
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > uses a non-owner NOBYPASSRLS runtime and missing scope sees no patient rows
+error: password authentication failed for user "clinic_app"
+ ❯ node_modules/pg-pool/index.js:45:11
+ ❯ ../tests/integration/foundation.test.ts:77:18
+     75|   });
+     76|   it('uses a non-owner NOBYPASSRLS runtime and missing scope sees no p…
+     77|     const role = await runtime.query('SELECT rolsuper, rolbypassrls FR…
+       |                  ^
+     78|     expect(role.rows[0]).toEqual({ rolsuper: false, rolbypassrls: fals…
+     79|     expect((await runtime.query('SELECT * FROM patient')).rows).toEqua…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[11/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > prevents audit mutation even for an authenticated runtime role
+AssertionError: expected error: password authentication failed for… { …(15) } to match object { code: '42501' }
+(17 matching properties omitted from actual)
+
+- Expected
++ Received
+
+- {
+-   "code": "42501",
++ DatabaseError {
++   "code": "28P01",
+  }
+
+ ❯ ../tests/integration/foundation.test.ts:82:76
+     80|   });
+     81|   it('prevents audit mutation even for an authenticated runtime role',…
+     82|     await expect(runtime.query("UPDATE audit_event SET action='TAMPERE…
+       |                                                                            ^
+     83|     await expect(runtime.query('DELETE FROM audit_event')).rejects.toM…
+     84|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[12/13]⎯
+
+ FAIL  ../tests/integration/foundation.test.ts > real PostgreSQL HTTP foundation > revokes an opaque session on logout
+AssertionError: expected 404 to be 201 // Object.is equality
+
+- Expected
++ Received
+
+- 201
++ 404
+
+ ❯ ../tests/integration/foundation.test.ts:86:64
+     84|   });
+     85|   it('revokes an opaque session on logout', async () => {
+     86|     expect((await request('/auth/logout', tokenA, {})).status).toBe(20…
+       |                                                                ^
+     87|     expect((await request('/patients', tokenA)).status).toBe(401);
+     88|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[13/13]⎯
+
+
+EXIT_CODE: 1
