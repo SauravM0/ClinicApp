@@ -9,6 +9,7 @@ import { cashPaymentInput, finalizeInput, invoiceInput, lineTotals, orderInput, 
 import { renderPrescriptionPdf } from './pdf';
 import { likeContains } from './sql';
 import { buildTallyXml } from './tally';
+import { buildNhcxClaimBundle, buildNhcxClaimResponse, buildNhcxPaymentNotice, validatePackageAllocations } from '../../packages/contracts/nhcx';
 import { buildAbdmBundle, type AbdmMedication } from '../../packages/contracts/abdm';
 import { fefoPickBatches, labSlaStatus, scheduleDispenseGuard, type FefoBatch } from '../../packages/contracts/lab-pharmacy';
 import * as labOrderImport from '../../packages/contracts/lab-pharmacy';
@@ -17,14 +18,18 @@ import {
   bedCleanInput,
   bedStayTaxRuleCode,
   calculateBillableDays,
+  calculateConsolidatedStayDays,
   clinicalDischargeInput,
   ipdBillInput,
   marInput,
   marUpdateInput,
   transferBedInput,
+  wardIndentInput,
+  wardIndentReturnInput,
 } from '../../packages/contracts/ipd';
 import { decryptPhi, encryptPhi, envelopeKeyVersion, hmacBlindIndex, openPhi, phiAad, sealPhi, unwrapTenantDek } from './dek';
 import { sendWhatsApp, type WhatsAppLanguage, type WhatsAppTemplateBase } from './whatsapp';
+import { branchModuleKeys, branchModuleUpdateInput, moduleForOperation, type BranchModuleKey } from '../../packages/contracts/enterprise-modules';
 
 
 const SYSTEM_USER_ID = '00000000-0000-4000-8000-000000000000';
@@ -104,14 +109,15 @@ const PERMISSIONS: Record<string, readonly string[]> = {
   IPD_BED_CLEANED: ['nurse', 'admin', 'reception'],
   IPD_WARD_INDENT_ISSUED: ['nurse', 'doctor', 'pharmacist', 'admin'],
   IPD_WARD_INDENT_RETURNED: ['nurse', 'pharmacist', 'admin'],
-  IPD_WARD_INDENT_CLEARED: ['pharmacist', 'admin'],
+  IPD_WARD_INDENT_CLEARED: ['nurse', 'pharmacist', 'admin'],
   IPD_ADVANCE_RECORDED: ['reception', 'billing', 'admin'],
   TPA_ELIGIBILITY_CHECKED: ['billing', 'admin'],
-  TPA_CLAIM_SUBMITTED: ['billing', 'admin'],
-  TPA_CLAIM_ADJUDICATED: ['billing', 'admin'],
-  TPA_CLAIM_SETTLED: ['billing', 'admin'],
-  IPD_DISCHARGE_COMPLETED: ['billing', 'admin', 'reception'],
+  NHCX_CLAIM_SUBMITTED: ['billing', 'admin'],
+  NHCX_CLAIM_ADJUDICATED: ['billing', 'admin'],
+  NHCX_CLAIM_SETTLED: ['billing', 'admin'],
+  IPD_DISCHARGE_COMPLETED: ['billing', 'admin', 'reception', 'nurse'],
   DOCTOR_PAYOUT_RECORDED: ['billing', 'admin'],
+  BRANCH_MODULE_UPDATED: ['admin'],
 };
 
 const TRANSITIONS: Record<string, readonly string[]> = {
@@ -233,6 +239,49 @@ export class Store {
     const res = await db.query('SELECT t.name AS clinic,b.name AS branch,b.code AS branch_code FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id]);
     return { ...res.rows[0], role: scope.role, user_id: scope.user_id };
   }); }
+  async branchModules(scope: Scope) {
+    return this.transaction(scope,async db => {
+      const configured=(await db.query(`SELECT module_key,enabled,config_version,updated_at FROM branch_module_config
+        WHERE tenant_id=$1 AND branch_id=$2`,[scope.tenant_id,scope.branch_id])).rows as
+        {module_key:BranchModuleKey;enabled:boolean;config_version:number;updated_at:string}[];
+      const byKey=new Map(configured.map(item=>[item.module_key,item]));
+      return branchModuleKeys.map(module_key=>{
+        const row=byKey.get(module_key);
+        return {module_key,enabled:row?.enabled??true,config_version:row?.config_version??0,updated_at:row?.updated_at??null};
+      });
+    });
+  }
+  async updateBranchModule(scope: Scope,moduleKey: BranchModuleKey,input: unknown,key: string,requestId: string) {
+    this.assertRole(scope,['admin']);
+    const parsed=branchModuleUpdateInput.parse(input);
+    return this.mutate(scope,'BRANCH_MODULE_UPDATED',key,{moduleKey,...parsed},requestId,async db=>{
+      await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[
+        `branch-module:${scope.tenant_id}:${scope.branch_id}:${moduleKey}`]);
+      const current=(await db.query(`SELECT config_version FROM branch_module_config
+        WHERE tenant_id=$1 AND branch_id=$2 AND module_key=$3 FOR UPDATE`,
+        [scope.tenant_id,scope.branch_id,moduleKey])).rows[0] as {config_version:number}|undefined;
+      const currentVersion=current?.config_version??0;
+      if(currentVersion!==parsed.expected_version) throw new ConflictException('Branch module setting changed; reload and retry');
+      if(!parsed.enabled) {
+        const activeSql:Record<BranchModuleKey,string>={
+          IPD:`SELECT 1 FROM admission WHERE tenant_id=$1 AND branch_id=$2 AND status IN ('ADMITTED','CLINICALLY_DISCHARGED','TPA_PENDING','BILL_SETTLED') LIMIT 1`,
+          LAB:`SELECT 1 FROM lab_order WHERE tenant_id=$1 AND branch_id=$2 AND status NOT IN ('VERIFIED','CANCELLED') LIMIT 1`,
+          PHARMACY:`SELECT 1 FROM return_quarantine WHERE tenant_id=$1 AND branch_id=$2 AND status='QUARANTINED' LIMIT 1`,
+        };
+        const pending=await db.query(activeSql[moduleKey],[scope.tenant_id,scope.branch_id]);
+        if(pending.rowCount) throw new ConflictException(`Cannot disable ${moduleKey}; active work must be completed first`);
+      }
+      const row=(await db.query(`INSERT INTO branch_module_config(id,tenant_id,branch_id,module_key,enabled,config_version,updated_by)
+        VALUES($1,$2,$3,$4,$5,1,$6)
+        ON CONFLICT(tenant_id,branch_id,module_key) DO UPDATE SET enabled=EXCLUDED.enabled,
+          config_version=branch_module_config.config_version+1,updated_by=EXCLUDED.updated_by,updated_at=now()
+        WHERE branch_module_config.config_version=$7
+        RETURNING id,module_key,enabled,config_version,updated_at`,
+        [randomUUID(),scope.tenant_id,scope.branch_id,moduleKey,parsed.enabled,scope.user_id,parsed.expected_version])).rows[0];
+      if(!row) throw new ConflictException('Branch module setting changed; reload and retry');
+      return row;
+    });
+  }
   async patients(scope: Scope,q?: string,limit=100,offset=0) { return this.transaction(scope,async db => {
     const cols = 'id,uhid,name,dob,dob_precision,gender,created_at';
     if (q) {
@@ -307,6 +356,12 @@ export class Store {
       if (existing.rowCount) {
         if (existing.rows[0].payload_hash !== hash) throw new ConflictException('Idempotency key already used for another payload');
         return existing.rows[0].response;
+      }
+      const moduleKey=moduleForOperation(operation);
+      if(moduleKey) {
+        const enabled=(await db.query(`SELECT enabled FROM branch_module_config
+          WHERE tenant_id=$1 AND branch_id=$2 AND module_key=$3`,[scope.tenant_id,scope.branch_id,moduleKey])).rows[0] as {enabled:boolean}|undefined;
+        if(enabled?.enabled===false) throw new ForbiddenException(`${moduleKey} is disabled for this branch`);
       }
       const entity = await fn(db);
       await db.query('INSERT INTO audit_event(id,tenant_id,branch_id,actor_id,action,entity_id,request_id) VALUES($1,$2,$3,$4,$5,$6,$7)',
@@ -565,13 +620,16 @@ export class Store {
     const adm = (await db.query(`SELECT id,current_bed_id,status,clinically_discharged_at FROM admission
       WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,[tenantId,invoice.admission_id])).rows[0] as
       { id: string; current_bed_id: string; status: string; clinically_discharged_at: Date | null } | undefined;
-    if (!adm || adm.status !== 'CLINICALLY_DISCHARGED') return;
+    if (!adm || !['CLINICALLY_DISCHARGED','TPA_PENDING'].includes(adm.status)) return;
+    const hasCashlessClaim=Number((await db.query(`SELECT 1 FROM tpa_claim_ledger WHERE tenant_id=$1 AND admission_id=$2
+      AND status IN ('SUBMITTED','PREAUTH_APPROVED','QUERY','APPROVED','PARTIAL','SETTLED') LIMIT 1`,[tenantId,adm.id])).rowCount ?? 0)>0;
     const settledAt = adm.clinically_discharged_at ?? new Date();
     await db.query(`UPDATE admission_bed_stay SET ended_at=COALESCE(ended_at,$3)
       WHERE tenant_id=$1 AND admission_id=$2 AND ended_at IS NULL`,[tenantId,adm.id,settledAt]);
-    await db.query(`UPDATE admission SET status='DISCHARGED',discharged_at=now(),version=version+1,updated_at=now()
-      WHERE tenant_id=$1 AND id=$2`,[tenantId,adm.id]);
-    await db.query(`UPDATE bed SET status='CLEANING',version=version+1,updated_at=now()
+    const nextAdmissionStatus=hasCashlessClaim?'BILL_SETTLED':'DISCHARGED';
+    await db.query(`UPDATE admission SET status=$3,discharged_at=CASE WHEN $3='DISCHARGED' THEN now() ELSE discharged_at END,version=version+1,updated_at=now()
+      WHERE tenant_id=$1 AND id=$2`,[tenantId,adm.id,nextAdmissionStatus]);
+    if (!hasCashlessClaim) await db.query(`UPDATE bed SET status='CLEANING',version=version+1,updated_at=now()
       WHERE tenant_id=$1 AND id=$2 AND status='OCCUPIED'`,[tenantId,adm.current_bed_id]);
   }
   async createInvoice(scope: Scope,input: z.infer<typeof invoiceInput>,key: string,requestId: string) {
@@ -980,18 +1038,56 @@ export class Store {
     return this.transaction(scope,async db => {
       const sales = (await db.query(`SELECT l.tax_rate_bps,l.line_subtotal_paise,l.line_tax_paise
         FROM invoice i JOIN invoice_line l ON l.invoice_id=i.id
-        WHERE i.status NOT IN ('DRAFT','VOIDED') AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1`,[date])).rows.map(r => ({ rateBps: r.tax_rate_bps, subtotalPaise: r.line_subtotal_paise, taxPaise: r.line_tax_paise }));
+        WHERE i.invoice_type='OPD' AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED')
+          AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1`,[date])).rows.map(r => ({ rateBps: r.tax_rate_bps, subtotalPaise: r.line_subtotal_paise, taxPaise: r.line_tax_paise }));
       const payments = (await db.query(`SELECT p.method,COALESCE(SUM(p.amount_paise),0)::int AS total FROM payment p
         JOIN invoice i ON i.id=p.invoice_id
         WHERE p.status='CAPTURED' AND (p.captured_at AT TIME ZONE 'Asia/Kolkata')::date=$1
-          AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1 GROUP BY p.method`,[date])).rows.map(r => ({ method: r.method, totalPaise: r.total }));
+          AND i.invoice_type='OPD' AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1 GROUP BY p.method`,[date])).rows.map(r => ({ method: r.method, totalPaise: r.total }));
       const receipts = (await db.query(`SELECT i.invoice_no,p.method,COALESCE(SUM(p.amount_paise),0)::int AS total FROM payment p
         JOIN invoice i ON i.id=p.invoice_id
         WHERE p.status='CAPTURED' AND (p.captured_at AT TIME ZONE 'Asia/Kolkata')::date=$1
-          AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date<$1
-          AND i.status NOT IN ('DRAFT','VOIDED') GROUP BY i.invoice_no,p.method`,[date])).rows.map(r => ({ invoiceNo: r.invoice_no, method: r.method, totalPaise: r.total }));
+          AND i.invoice_type='OPD' AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date<$1
+          AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED') GROUP BY i.invoice_no,p.method`,[date])).rows.map(r => ({ invoiceNo: r.invoice_no, method: r.method, totalPaise: r.total }));
       const branch = (await db.query('SELECT code FROM branch WHERE id=$1',[scope.branch_id])).rows[0];
-      return buildTallyXml({ branchCode: branch.code, date, sales, payments, receipts });
+      const ipdInvoices=(await db.query(`SELECT i.id,i.invoice_no,i.total_paise,i.paid_paise,p.name AS patient_name
+        FROM invoice i JOIN patient p ON p.id=i.patient_id WHERE i.tenant_id=$1 AND i.branch_id=$2 AND i.invoice_type='IPD'
+          AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED') AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$3
+        ORDER BY i.invoice_no`,[scope.tenant_id,scope.branch_id,date])).rows;
+      const ipdSales=[];
+      for (const invoice of ipdInvoices) {
+        const lines=(await db.query('SELECT tax_rate_bps,line_subtotal_paise,line_tax_paise FROM invoice_line WHERE tenant_id=$1 AND invoice_id=$2 ORDER BY id',
+          [scope.tenant_id,invoice.id])).rows.map(line=>({rateBps:line.tax_rate_bps,subtotalPaise:line.line_subtotal_paise,taxPaise:line.line_tax_paise}));
+        const captured=(await db.query(`SELECT method,COALESCE(SUM(amount_paise),0)::int AS total FROM payment
+          WHERE tenant_id=$1 AND invoice_id=$2 AND status='CAPTURED' AND method NOT IN ('ADVANCE','TPA_CREDIT') GROUP BY method`,[scope.tenant_id,invoice.id])).rows;
+        const advance=Number((await db.query(`SELECT COALESCE(SUM(amount_paise),0)::int AS total FROM payment
+          WHERE tenant_id=$1 AND invoice_id=$2 AND status='CAPTURED' AND method='ADVANCE'`,[scope.tenant_id,invoice.id])).rows[0].total);
+        const paymentTotal=captured.reduce((n,p)=>n+Number(p.total),0);
+        const tpaRow=(await db.query(`SELECT COALESCE(SUM(approved_paise),0)::int AS total,MIN(insurer_name) AS insurer_name
+          FROM tpa_claim_ledger WHERE tenant_id=$1 AND invoice_id=$2 AND status IN ('PREAUTH_APPROVED','APPROVED','PARTIAL','SETTLED')`,
+          [scope.tenant_id,invoice.id])).rows[0];
+        const tpaDue=Math.min(Number(tpaRow.total),Math.max(0,Number(invoice.total_paise)-advance-paymentTotal));
+        ipdSales.push({invoiceNo:invoice.invoice_no,partyLedgerName:tpaRow.insurer_name ?? 'Sundry Debtors',date,tpaReceivablePaise:tpaDue,
+          advanceAppliedPaise:advance,payments:captured.map(p=>({method:p.method,totalPaise:Number(p.total)})),
+          patientSelfPayPaise:Math.max(0,Number(invoice.total_paise)-tpaDue-advance-paymentTotal),lines,
+          narration:`IPD bill ${invoice.invoice_no} - ${invoice.patient_name}`});
+      }
+      const advances=(await db.query(`SELECT a.id,a.method,a.amount_paise,a.created_at,p.name AS patient_name
+        FROM ipd_advance a JOIN patient p ON p.tenant_id=a.tenant_id AND p.id=a.patient_id
+        WHERE a.tenant_id=$1 AND a.branch_id=$2 AND (a.created_at AT TIME ZONE 'Asia/Kolkata')::date=$3 ORDER BY a.created_at,a.id`,
+        [scope.tenant_id,scope.branch_id,date])).rows.map(a=>({advanceId:a.id,patientName:a.patient_name,method:a.method,amountPaise:a.amount_paise,date}));
+      const tpaSettlements=(await db.query(`SELECT c.invoice_id,i.invoice_no,c.insurer_name,c.net_settled_paise,c.tds_194j_paise,c.disallowed_paise,c.utr_no,c.updated_at
+        FROM tpa_claim_ledger c JOIN invoice i ON i.tenant_id=c.tenant_id AND i.id=c.invoice_id
+        WHERE c.tenant_id=$1 AND c.branch_id=$2 AND c.status='SETTLED' AND (c.updated_at AT TIME ZONE 'Asia/Kolkata')::date=$3
+        ORDER BY c.updated_at,c.id`,[scope.tenant_id,scope.branch_id,date])).rows.map(c=>({invoiceNo:c.invoice_no,partyLedgerName:c.insurer_name,
+          netSettledPaise:c.net_settled_paise,tds194jPaise:c.tds_194j_paise,disallowedPaise:c.disallowed_paise,utrNo:c.utr_no,date}));
+      const tdsJournals=(await db.query(`SELECT p.base_fee_paise,p.tds_rate_bps,p.tds_paise,p.withholding_code,
+          s.display_name AS doctor_name,i.invoice_no,p.created_at
+        FROM doctor_payout p JOIN staff_user s ON s.id=p.doctor_id LEFT JOIN invoice i ON i.tenant_id=p.tenant_id AND i.id=p.invoice_id
+        WHERE p.tenant_id=$1 AND p.branch_id=$2 AND (p.created_at AT TIME ZONE 'Asia/Kolkata')::date=$3 ORDER BY p.created_at,p.id`,
+        [scope.tenant_id,scope.branch_id,date])).rows.map(p=>({doctorName:p.doctor_name,baseFeePaise:p.base_fee_paise,tdsRateBps:p.tds_rate_bps,
+          tdsPaise:p.tds_paise,invoiceNo:p.invoice_no,date}));
+      return buildTallyXml({ branchCode: branch.code, date, sales, payments, receipts, ipdSales, advances, tpaSettlements, tdsJournals });
     });
   }
   private adminDb(): Pool {
@@ -1333,6 +1429,212 @@ export class Store {
         [scope.tenant_id,input.status,scope.user_id,input.administered_at ?? null,input.notes ?? null,scope.branch_id,marId])).rows[0];
     });
   }
+  async wardIndents(scope: Scope,admissionId: string) {
+    this.assertRole(scope,['nurse','pharmacist','billing','admin']);
+    return this.transaction(scope,async db => {
+      const exists = await db.query('SELECT 1 FROM admission WHERE tenant_id=$1 AND branch_id=$2 AND id=$3',[scope.tenant_id,scope.branch_id,admissionId]);
+      if (!exists.rowCount) throw new NotFoundException('Admission not found');
+      return (await db.query(`SELECT w.*,i.sku,i.brand_name,
+        COALESCE(jsonb_agg(jsonb_build_object('batch_id',l.batch_id,'quantity',l.quantity,'returned_qty',l.returned_qty,'unit_price_paise',l.unit_price_paise))
+          FILTER (WHERE l.id IS NOT NULL),'[]'::jsonb) AS lines
+        FROM ward_indent w JOIN pharmacy_item i ON i.id=w.item_id LEFT JOIN ward_indent_line l ON l.indent_id=w.id
+        WHERE w.tenant_id=$1 AND w.branch_id=$2 AND w.admission_id=$3 GROUP BY w.id,i.sku,i.brand_name ORDER BY w.created_at,w.id`,
+        [scope.tenant_id,scope.branch_id,admissionId])).rows;
+    });
+  }
+  async tpaClaims(scope: Scope,admissionId: string) {
+    this.assertRole(scope,['billing','admin','doctor']);
+    return this.transaction(scope,async db => {
+      const rows=(await db.query(`SELECT * FROM tpa_claim_ledger WHERE tenant_id=$1 AND branch_id=$2 AND admission_id=$3 ORDER BY created_at,id`,
+        [scope.tenant_id,scope.branch_id,admissionId])).rows;
+      return Promise.all(rows.map(async row=>({ ...row,
+        claim_bundle:await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'tpa_claim_ledger',row.id,'claim_bundle',row.claim_bundle),
+        response_bundle:row.response_bundle ? await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'tpa_claim_ledger',row.id,'response_bundle',row.response_bundle) : null,
+        payment_notice_bundle:row.payment_notice_bundle ? await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'tpa_claim_ledger',row.id,'payment_notice_bundle',row.payment_notice_bundle) : null,
+      })));
+    });
+  }
+  async submitTpaClaim(scope: Scope,admissionId: string,input: z.infer<typeof import('../../packages/contracts/nhcx').tpaSubmitInput>,key: string,requestId: string) {
+    this.assertRole(scope,['billing','admin']);
+    return this.mutate(scope,'NHCX_CLAIM_SUBMITTED',key,{admissionId,...input},requestId,async db=>{
+      const adm=(await db.query(`SELECT a.id,a.patient_id,a.status,p.name,p.gender,p.dob,t.name AS clinic,b.name AS branch,
+          d.display_name AS doctor_name,d.reg_no
+        FROM admission a JOIN patient p ON p.tenant_id=a.tenant_id AND p.id=a.patient_id
+        JOIN tenant t ON t.id=a.tenant_id JOIN branch b ON b.tenant_id=a.tenant_id AND b.id=a.branch_id
+        JOIN staff_user d ON d.id=a.doctor_id WHERE a.tenant_id=$1 AND a.branch_id=$2 AND a.id=$3 FOR UPDATE OF a`,
+        [scope.tenant_id,scope.branch_id,admissionId])).rows[0] as { id:string; patient_id:string; status:string; name:string; gender:string; dob:string|null; clinic:string; branch:string; doctor_name:string; reg_no:string|null }|undefined;
+      if (!adm) throw new NotFoundException('Admission not found');
+      if (!['ADMITTED','CLINICALLY_DISCHARGED','TPA_PENDING'].includes(adm.status)) throw new ConflictException('Closed admissions cannot submit a claim');
+      const invoice=(await db.query(`SELECT id,invoice_no,total_paise,status FROM invoice WHERE tenant_id=$1 AND branch_id=$2 AND admission_id=$3
+        AND invoice_type='IPD' AND status IN ('FINALIZED','PARTIALLY_PAID','PAID') ORDER BY finalized_at DESC LIMIT 1 FOR UPDATE`,
+        [scope.tenant_id,scope.branch_id,admissionId])).rows[0] as { id:string; invoice_no:string; total_paise:number; status:string }|undefined;
+      if (!invoice) throw new ConflictException('A finalized IPD invoice is required before submitting this claim');
+      const amount=input.claimed_paise ?? Number(invoice.total_paise);
+      if (amount>Number(invoice.total_paise)) throw new UnprocessableEntityException('Claim amount cannot exceed the finalized IPD invoice');
+      const billLines=(await db.query('SELECT service_code,description,quantity,unit_price_paise,line_total_paise FROM invoice_line WHERE tenant_id=$1 AND invoice_id=$2 ORDER BY id',
+        [scope.tenant_id,invoice.id])).rows;
+      const claimId=randomUUID();
+      const bundle=buildNhcxClaimBundle({claimId,claimUse:input.claim_use,patientId:adm.patient_id,patientName:adm.name,
+        patientGender:(['male','female','other','unknown'].includes(adm.gender)?adm.gender:'unknown') as 'male'|'female'|'other'|'unknown',
+        patientDob:adm.dob,insurerName:input.insurer_name,providerName:`${adm.clinic} - ${adm.branch}`,
+        policyNo:input.policy_no,admissionId,invoiceNo:invoice.invoice_no,claimedPaise:amount,
+        practitionerName:adm.doctor_name,items:billLines.map((line,index)=>({sequence:index+1,code:line.service_code,description:line.description,
+          quantity:Number(line.quantity),unitPricePaise:Number(line.unit_price_paise),netPaise:Number(line.line_total_paise)}))});
+      const {dek,keyVersion}=await this.tenantDekInfo(db,scope.tenant_id);
+      const sealed=sealPhi(dek,scope.tenant_id,bundle,phiAad(scope.tenant_id,'tpa_claim_ledger',claimId,'claim_bundle',keyVersion),keyVersion);
+      const row=(await db.query(`INSERT INTO tpa_claim_ledger(id,tenant_id,branch_id,admission_id,invoice_id,insurer_name,policy_no,claim_use,fhir_claim_id,
+          status,claimed_paise,claim_bundle,created_by)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'SUBMITTED',$10,$11,$12) RETURNING id,status,fhir_claim_id,claimed_paise,created_at`,
+        [claimId,scope.tenant_id,scope.branch_id,admissionId,invoice.id,input.insurer_name,input.policy_no,input.claim_use,claimId,amount,JSON.stringify(sealed),scope.user_id])).rows[0];
+      if (adm.status==='CLINICALLY_DISCHARGED') await db.query("UPDATE admission SET status='TPA_PENDING',version=version+1,updated_at=now() WHERE tenant_id=$1 AND id=$2",[scope.tenant_id,admissionId]);
+      return {...row,claim_bundle:bundle};
+    });
+  }
+  async adjudicateTpaClaim(scope: Scope,claimId: string,input: z.infer<typeof import('../../packages/contracts/nhcx').tpaAdjudicateInput>,key: string,requestId: string) {
+    this.assertRole(scope,['billing','admin']);
+    return this.mutate(scope,'NHCX_CLAIM_ADJUDICATED',key,{claimId,...input},requestId,async db=>{
+      const claim=(await db.query(`SELECT c.*,a.patient_id,p.name FROM tpa_claim_ledger c
+        JOIN admission a ON a.tenant_id=c.tenant_id AND a.branch_id=c.branch_id AND a.id=c.admission_id
+        JOIN patient p ON p.tenant_id=a.tenant_id AND p.id=a.patient_id
+        WHERE c.tenant_id=$1 AND c.branch_id=$2 AND c.id=$3 FOR UPDATE OF c`,[scope.tenant_id,scope.branch_id,claimId])).rows[0] as
+        {id:string;status:string;claim_use:string;fhir_claim_id:string;insurer_name:string;claimed_paise:number;patient_id:string;name:string}|undefined;
+      if (!claim) throw new NotFoundException('NHCX claim not found');
+      if (!['SUBMITTED','PREAUTH_APPROVED','QUERY'].includes(claim.status)) throw new ConflictException('Claim is already adjudicated or settled');
+      if (input.approved_paise+input.copay_paise+input.disallowed_paise>Number(claim.claimed_paise)) throw new UnprocessableEntityException('Adjudication amounts exceed claimed amount');
+      const status=input.decision;
+      const response=buildNhcxClaimResponse({responseId:randomUUID(),fhirClaimId:claim.fhir_claim_id,claimUse:claim.claim_use as 'preauthorization'|'claim',
+        patientId:claim.patient_id,patientName:claim.name,insurerName:claim.insurer_name,outcome:status==='QUERY'?'partial':status==='REJECTED'?'error':'complete',
+        statusDecision:status,claimedPaise:Number(claim.claimed_paise),approvedPaise:input.approved_paise,copayPaise:input.copay_paise,
+        disallowedPaise:input.disallowed_paise,disposition:input.disposition,queryText:input.query_text});
+      const {dek,keyVersion}=await this.tenantDekInfo(db,scope.tenant_id);
+      const sealed=sealPhi(dek,scope.tenant_id,response,phiAad(scope.tenant_id,'tpa_claim_ledger',claimId,'response_bundle',keyVersion),keyVersion);
+      const updated=(await db.query(`UPDATE tpa_claim_ledger SET status=$1,approved_paise=$2,copay_paise=$3,disallowed_paise=$4,
+          response_bundle=$5,updated_at=now() WHERE tenant_id=$6 AND id=$7 RETURNING id,status,approved_paise,copay_paise,disallowed_paise`,
+        [status,input.approved_paise,input.copay_paise,input.disallowed_paise,JSON.stringify(sealed),scope.tenant_id,claimId])).rows[0];
+      return {...updated,response_bundle:response};
+    });
+  }
+  async settleTpaClaim(scope: Scope,claimId: string,input: z.infer<typeof import('../../packages/contracts/nhcx').tpaSettleInput>,key: string,requestId: string) {
+    this.assertRole(scope,['billing','admin']);
+    return this.mutate(scope,'NHCX_CLAIM_SETTLED',key,{claimId,...input},requestId,async db=>{
+      const claim=(await db.query(`SELECT c.*,a.patient_id,p.name,t.name AS clinic,b.name AS branch,i.total_paise,i.paid_paise
+        FROM tpa_claim_ledger c JOIN admission a ON a.tenant_id=c.tenant_id AND a.branch_id=c.branch_id AND a.id=c.admission_id
+        JOIN patient p ON p.tenant_id=a.tenant_id AND p.id=a.patient_id JOIN tenant t ON t.id=a.tenant_id
+        JOIN branch b ON b.tenant_id=a.tenant_id AND b.id=a.branch_id JOIN invoice i ON i.tenant_id=c.tenant_id AND i.id=c.invoice_id
+        WHERE c.tenant_id=$1 AND c.branch_id=$2 AND c.id=$3 FOR UPDATE OF c,i`,[scope.tenant_id,scope.branch_id,claimId])).rows[0] as
+        {id:string;invoice_id:string;status:string;fhir_claim_id:string;insurer_name:string;claimed_paise:number;approved_paise:number;tds_194j_paise:number;patient_id:string;name:string;clinic:string;branch:string;total_paise:number;paid_paise:number}|undefined;
+      if (!claim) throw new NotFoundException('NHCX claim not found');
+      if (!['APPROVED','PARTIAL'].includes(claim.status)) throw new ConflictException('Only an approved claim can be settled');
+      if (input.net_settled_paise+input.tds_194j_paise>Number(claim.approved_paise)) throw new UnprocessableEntityException('Settlement exceeds approved amount');
+      const notice=buildNhcxPaymentNotice({noticeId:randomUUID(),fhirClaimId:claim.fhir_claim_id,insurerName:claim.insurer_name,
+        providerName:`${claim.clinic} - ${claim.branch}`,utrNo:input.utr_no,approvedPaise:Number(claim.approved_paise),
+        tds194jPaise:input.tds_194j_paise,netSettledPaise:input.net_settled_paise,paymentDate:input.settled_at?.slice(0,10)});
+      const {dek,keyVersion}=await this.tenantDekInfo(db,scope.tenant_id);
+      const sealed=sealPhi(dek,scope.tenant_id,notice,phiAad(scope.tenant_id,'tpa_claim_ledger',claimId,'payment_notice_bundle',keyVersion),keyVersion);
+      await db.query(`UPDATE tpa_claim_ledger SET status='SETTLED',net_settled_paise=$1,tds_194j_paise=$2,utr_no=$3,
+        payment_notice_bundle=$4,updated_at=COALESCE($5::timestamptz,now()) WHERE tenant_id=$6 AND id=$7`,
+        [input.net_settled_paise,input.tds_194j_paise,input.utr_no,JSON.stringify(sealed),input.settled_at ?? null,scope.tenant_id,claimId]);
+      const credit=input.net_settled_paise+input.tds_194j_paise;
+      if (credit>Number(claim.total_paise)-Number(claim.paid_paise)) throw new UnprocessableEntityException('TPA credit exceeds the invoice balance; reconcile patient and insurer shares first');
+      if (credit>0) {
+        const paymentId=randomUUID();
+        await db.query(`INSERT INTO payment(id,tenant_id,branch_id,invoice_id,method,status,amount_paise,captured_at,provider,provider_payment_id)
+          VALUES($1,$2,$3,$4,'TPA_CREDIT','CAPTURED',$5,COALESCE($6::timestamptz,now()),'nhcx',$7)`,
+          [paymentId,scope.tenant_id,scope.branch_id,claim.invoice_id,credit,input.settled_at ?? null,input.utr_no]);
+        await db.query('INSERT INTO payment_allocation(id,tenant_id,branch_id,payment_id,invoice_id,amount_paise) VALUES($1,$2,$3,$4,$5,$6)',
+          [randomUUID(),scope.tenant_id,scope.branch_id,paymentId,claim.invoice_id,credit]);
+      }
+      const paid=Math.min(Number(claim.total_paise),Number(claim.paid_paise)+credit);
+      const invoiceStatus=paid>=Number(claim.total_paise)?'PAID':paid>0?'PARTIALLY_PAID':'FINALIZED';
+      const invoice=(await db.query(`UPDATE invoice SET paid_paise=$1,status=$2,version=version+1,updated_at=now() WHERE tenant_id=$3 AND id=$4 RETURNING *`,
+        [paid,invoiceStatus,scope.tenant_id,claim.invoice_id])).rows[0];
+      await this.settleAdmissionIfPaid(db,scope.tenant_id,invoice,invoiceStatus);
+      return {id:claimId,status:'SETTLED',utr_no:input.utr_no,net_settled_paise:input.net_settled_paise,tds_194j_paise:input.tds_194j_paise,
+        payment_notice_bundle:notice,invoice};
+    });
+  }
+  async completeDischarge(scope: Scope,admissionId: string,input: z.infer<typeof import('../../packages/contracts/nhcx').dischargeCompleteInput>,key: string,requestId: string) {
+    this.assertRole(scope,['billing','admin','nurse']);
+    return this.mutate(scope,'IPD_DISCHARGE_COMPLETED',key,{admissionId,...input},requestId,async db=>{
+      const adm=(await db.query('SELECT * FROM admission WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 FOR UPDATE',[scope.tenant_id,scope.branch_id,admissionId])).rows[0] as
+        {id:string;status:string;version:number;current_bed_id:string}|undefined;
+      if (!adm) throw new NotFoundException('Admission not found');
+      if (adm.status!=='BILL_SETTLED') throw new ConflictException('Billing and cashless settlement must complete before physical discharge');
+      if (adm.version!==input.expected_version) throw new ConflictException('Stale admission version');
+      await db.query('UPDATE admission_bed_stay SET ended_at=COALESCE(ended_at,$3) WHERE tenant_id=$1 AND admission_id=$2 AND ended_at IS NULL',
+        [scope.tenant_id,admissionId,input.discharged_at ?? new Date().toISOString()]);
+      const updated=(await db.query(`UPDATE admission SET status='DISCHARGED',discharged_at=COALESCE($1::timestamptz,now()),version=version+1,updated_at=now()
+        WHERE tenant_id=$2 AND branch_id=$3 AND id=$4 RETURNING *`,[input.discharged_at ?? null,scope.tenant_id,scope.branch_id,admissionId])).rows[0];
+      await db.query("UPDATE bed SET status='CLEANING',version=version+1,updated_at=now() WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 AND status='OCCUPIED'",
+        [scope.tenant_id,scope.branch_id,adm.current_bed_id]);
+      return updated;
+    });
+  }
+  async issueWardIndent(scope: Scope,admissionId: string,input: z.infer<typeof wardIndentInput>,key: string,requestId: string) {
+    this.assertRole(scope,['nurse','pharmacist','admin']);
+    return this.mutate(scope,'IPD_WARD_INDENT_ISSUED',key,{admissionId,...input},requestId,async db => {
+      const adm = (await db.query(`SELECT id,patient_id,status FROM admission WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 FOR UPDATE`,
+        [scope.tenant_id,scope.branch_id,admissionId])).rows[0] as { id:string; patient_id:string; status:string } | undefined;
+      if (!adm) throw new NotFoundException('Admission not found');
+      if (adm.status !== 'ADMITTED') throw new ConflictException('Ward stock can only be issued to an active admission');
+      const item = (await db.query('SELECT id FROM pharmacy_item WHERE tenant_id=$1 AND sku=$2 AND active',[scope.tenant_id,input.sku])).rows[0] as { id:string } | undefined;
+      if (!item) throw new UnprocessableEntityException('Unknown pharmacy SKU');
+      const indentId = randomUUID();
+      await db.query(`INSERT INTO ward_indent(id,tenant_id,branch_id,admission_id,patient_id,item_id,quantity,status,requested_by,issued_by)
+        VALUES($1,$2,$3,$4,$5,$6,$7,'REQUESTED',$8,$8)`,
+        [indentId,scope.tenant_id,scope.branch_id,admissionId,adm.patient_id,item.id,input.quantity,scope.user_id]);
+      const batches = (await db.query(`SELECT id,expiry_date::text AS "expiryDate",qty_on_hand AS "qtyOnHand",quarantined
+        FROM pharmacy_batch WHERE tenant_id=$1 AND branch_id=$2 AND item_id=$3 ORDER BY expiry_date,id FOR UPDATE`,
+        [scope.tenant_id,scope.branch_id,item.id])).rows as { id:string; expiryDate:string; qtyOnHand:number; quarantined:boolean }[];
+      const today = (await db.query("SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date::text AS d")).rows[0].d as string;
+      let picks;
+      try { picks = fefoPickBatches(batches.map(b => ({ id:b.id, expiryDate:b.expiryDate, qtyOnHand:b.qtyOnHand, quarantined:b.quarantined })),input.quantity,today); }
+      catch (error) { throw new UnprocessableEntityException(error instanceof Error ? error.message : 'Insufficient sellable stock'); }
+      const lines = [];
+      for (const pick of picks) {
+        const batch = batches.find(b => b.id === pick.batchId)!;
+        const price = (await db.query('SELECT mrp_paise FROM pharmacy_batch WHERE tenant_id=$1 AND branch_id=$2 AND id=$3',[scope.tenant_id,scope.branch_id,batch.id])).rows[0].mrp_paise as number;
+        lines.push((await db.query(`INSERT INTO ward_indent_line(id,tenant_id,branch_id,indent_id,item_id,batch_id,quantity,unit_price_paise)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,[randomUUID(),scope.tenant_id,scope.branch_id,indentId,item.id,batch.id,pick.quantity,price])).rows[0]);
+      }
+      const indent = (await db.query("UPDATE ward_indent SET status='ISSUED',updated_at=now() WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 RETURNING *",
+        [scope.tenant_id,scope.branch_id,indentId])).rows[0];
+      return { ...indent, lines };
+    });
+  }
+  async returnWardIndent(scope: Scope,indentId: string,input: z.infer<typeof wardIndentReturnInput>,key: string,requestId: string) {
+    this.assertRole(scope,['nurse','pharmacist','admin']);
+    return this.mutate(scope,'IPD_WARD_INDENT_RETURNED',key,{indentId,...input},requestId,async db => {
+      const indent = (await db.query('SELECT * FROM ward_indent WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 FOR UPDATE',
+        [scope.tenant_id,scope.branch_id,indentId])).rows[0] as { id:string; quantity:number; returned_qty:number; status:string } | undefined;
+      if (!indent) throw new NotFoundException('Ward indent not found');
+      if (indent.status !== 'ISSUED' || input.quantity > indent.quantity-indent.returned_qty) throw new ConflictException('Return exceeds the unreturned issued quantity');
+      const lines = (await db.query('SELECT * FROM ward_indent_line WHERE tenant_id=$1 AND branch_id=$2 AND indent_id=$3 ORDER BY created_at,id FOR UPDATE',
+        [scope.tenant_id,scope.branch_id,indentId])).rows as { id:string; quantity:number; returned_qty:number }[];
+      let remaining=input.quantity;
+      for (const line of lines) {
+        const take=Math.min(remaining,line.quantity-line.returned_qty);
+        if (take>0) { await db.query('UPDATE ward_indent_line SET returned_qty=returned_qty+$1 WHERE tenant_id=$2 AND id=$3',[take,scope.tenant_id,line.id]); remaining-=take; }
+        if (!remaining) break;
+      }
+      return (await db.query(`UPDATE ward_indent SET returned_qty=returned_qty+$1,
+        status=CASE WHEN returned_qty+$1=quantity THEN 'RETURNED' ELSE 'ISSUED' END,updated_at=now()
+        WHERE tenant_id=$2 AND branch_id=$3 AND id=$4 RETURNING *`,[input.quantity,scope.tenant_id,scope.branch_id,indentId])).rows[0];
+    });
+  }
+  async clearWardIndent(scope: Scope,indentId: string,key: string,requestId: string) {
+    this.assertRole(scope,['nurse','pharmacist','admin']);
+    return this.mutate(scope,'IPD_WARD_INDENT_CLEARED',key,{indentId},requestId,async db => {
+      const row=(await db.query("UPDATE ward_indent SET status='CLEARED',cleared_by=$1,updated_at=now() WHERE tenant_id=$2 AND branch_id=$3 AND id=$4 AND status='ISSUED' RETURNING *",
+        [scope.user_id,scope.tenant_id,scope.branch_id,indentId])).rows[0];
+      if (!row) {
+        const exists=await db.query('SELECT id FROM ward_indent WHERE tenant_id=$1 AND branch_id=$2 AND id=$3',[scope.tenant_id,scope.branch_id,indentId]);
+        if (!exists.rowCount) throw new NotFoundException('Ward indent not found');
+        throw new ConflictException('Only an issued ward indent can be cleared');
+      }
+      return row;
+    });
+  }
   async clinicalDischarge(scope: Scope,admissionId: string,input: z.infer<typeof clinicalDischargeInput>,key: string,requestId: string) {
     return this.mutate(scope,'IPD_CLINICAL_DISCHARGED',key,{admissionId,...input},requestId,async db => {
       const adm = (await db.query('SELECT * FROM admission WHERE tenant_id=$1 AND branch_id=$2 AND id=$3 FOR UPDATE',
@@ -1344,11 +1646,20 @@ export class Store {
         WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role='doctor' AND s.active`,
         [scope.tenant_id,scope.branch_id,scope.user_id])).rows[0] as { reg_no: string | null } | undefined;
       if (!doctor?.reg_no?.trim()) throw new ForbiddenException('Only a registered doctor may authorize clinical discharge');
+      const openIndents = await db.query(`SELECT 1 FROM ward_indent WHERE tenant_id=$1 AND branch_id=$2 AND admission_id=$3
+        AND status IN ('REQUESTED','ISSUED') LIMIT 1`,[scope.tenant_id,scope.branch_id,admissionId]);
+      if (openIndents.rowCount) throw new ConflictException('Open ward pharmacy indents must be returned or cleared before clinical discharge');
       const { dek, keyVersion } = await this.tenantDekInfo(db,scope.tenant_id);
       const sealedSummary = sealPhi(dek,scope.tenant_id,input.discharge_summary,phiAad(scope.tenant_id,'admission',admissionId,'discharge_summary',keyVersion),keyVersion);
-      const updated = (await db.query(`UPDATE admission SET status='CLINICALLY_DISCHARGED',clinically_discharged_at=now(),
+      let updated = (await db.query(`UPDATE admission SET status='CLINICALLY_DISCHARGED',clinically_discharged_at=now(),
         clinically_discharged_by=$2,discharge_summary=$3,version=version+1,updated_at=now() WHERE tenant_id=$1 AND id=$4 RETURNING *`,
         [scope.tenant_id,scope.user_id,JSON.stringify(sealedSummary),admissionId])).rows[0];
+      const paidInvoice = (await db.query(`SELECT id,admission_id,invoice_type FROM invoice WHERE tenant_id=$1 AND admission_id=$2
+        AND invoice_type='IPD' AND status='PAID' ORDER BY finalized_at DESC LIMIT 1`,[scope.tenant_id,admissionId])).rows[0];
+      if (paidInvoice) {
+        await this.settleAdmissionIfPaid(db,scope.tenant_id,paidInvoice,'PAID');
+        updated = (await db.query('SELECT * FROM admission WHERE tenant_id=$1 AND id=$2',[scope.tenant_id,admissionId])).rows[0];
+      }
       return { ...updated, discharge_summary: input.discharge_summary };
     });
   }
@@ -1358,7 +1669,7 @@ export class Store {
         [scope.tenant_id,scope.branch_id,admissionId])).rows[0] as
         { id: string; patient_id: string; visit_id: string | null; status: string; clinically_discharged_at: Date | null } | undefined;
       if (!adm) throw new NotFoundException('Admission not found');
-      if (adm.status === 'CANCELLED') throw new ConflictException('Cancelled admissions cannot be billed');
+      if (['CANCELLED','DISCHARGED'].includes(adm.status)) throw new ConflictException('Closed admissions cannot be billed');
       const existing = (await db.query(`SELECT * FROM invoice WHERE tenant_id=$1 AND admission_id=$2 AND invoice_type='IPD' AND status<>'VOIDED' FOR UPDATE`,
         [scope.tenant_id,admissionId])).rows[0] as { id: string; status: string } | undefined;
       if (existing && !['DRAFT','PROVISIONAL'].includes(existing.status)) {
@@ -1376,10 +1687,16 @@ export class Store {
       const fallbackEnd = input.ended_at ?? (adm.clinically_discharged_at ? new Date(adm.clinically_discharged_at).toISOString() : nowRow.moment.toISOString());
       const lines: { id: string; service_code: string; description: string; sac_hsn: string; quantity: number; unit_price_paise: number; tax_rate_bps: number; subtotal: number; tax: number; total: number }[] = [];
       let subtotal = 0, tax = 0;
+      const consolidatedDays = calculateConsolidatedStayDays(stays.map(stay => ({
+        id: stay.id, daily_tariff_paise: stay.daily_tariff_paise,
+        started_at: new Date(stay.started_at).toISOString(),
+        ended_at: stay.ended_at ? new Date(stay.ended_at).toISOString() : fallbackEnd,
+      })));
       for (const stay of stays) {
         const startedIso = new Date(stay.started_at).toISOString();
         const endedIso = stay.ended_at ? new Date(stay.ended_at).toISOString() : fallbackEnd;
-        const days = calculateBillableDays(startedIso,endedIso);
+        const days = consolidatedDays.get(stay.id) ?? calculateBillableDays(startedIso,endedIso);
+        if (days === 0) continue;
         const code = bedStayTaxRuleCode(stay.ward_type,stay.daily_tariff_paise);
         const rule = (await db.query(`SELECT sac_hsn,rate_bps FROM tax_rule WHERE tenant_id=$1 AND code=$2
           AND effective_from<=$3 AND (effective_to IS NULL OR effective_to>=$3) ORDER BY effective_from DESC LIMIT 1`,
@@ -1391,6 +1708,25 @@ export class Store {
           id: randomUUID(), service_code: code, description: `${stay.ward_name} (${stay.bed_code})`,
           sac_hsn: rule.sac_hsn, quantity: days, unit_price_paise: stay.daily_tariff_paise, tax_rate_bps: rule.rate_bps, ...totals,
         });
+      }
+      const wardLines = (await db.query(`SELECT l.id,l.quantity-l.returned_qty AS quantity,l.unit_price_paise,i.brand_name
+        FROM ward_indent w JOIN ward_indent_line l ON l.tenant_id=w.tenant_id AND l.branch_id=w.branch_id AND l.indent_id=w.id
+        JOIN pharmacy_item i ON i.tenant_id=l.tenant_id AND i.id=l.item_id
+        WHERE w.tenant_id=$1 AND w.branch_id=$2 AND w.admission_id=$3 AND w.status IN ('ISSUED','CLEARED','RETURNED')
+          AND l.quantity>l.returned_qty ORDER BY l.created_at,l.id`,[scope.tenant_id,scope.branch_id,admissionId])).rows as
+        { id:string; quantity:number; unit_price_paise:number; brand_name:string }[];
+      if (wardLines.length) {
+        const compositeRule=(await db.query(`SELECT sac_hsn,rate_bps FROM tax_rule WHERE tenant_id=$1 AND code='IPD_PHARMA_COMPOSITE'
+          AND effective_from<=$2 AND (effective_to IS NULL OR effective_to>=$2) ORDER BY effective_from DESC LIMIT 1`,
+          [scope.tenant_id,nowRow.d])).rows[0] as { sac_hsn:string; rate_bps:number } | undefined;
+        if (!compositeRule || compositeRule.rate_bps!==0) throw new UnprocessableEntityException('Missing approved zero-rated IPD composite pharmacy configuration');
+        for (const wardLine of wardLines) {
+          const totals=lineTotals(wardLine.quantity,wardLine.unit_price_paise,compositeRule.rate_bps);
+          subtotal+=totals.subtotal; tax+=totals.tax;
+          lines.push({ id:randomUUID(),service_code:'IPD_PHARMA_COMPOSITE',description:`IPD ward supply: ${wardLine.brand_name}`,
+            sac_hsn:compositeRule.sac_hsn,quantity:wardLine.quantity,unit_price_paise:wardLine.unit_price_paise,
+            tax_rate_bps:compositeRule.rate_bps,...totals });
+        }
       }
       for (const extra of input.extra_lines) {
         const service = (await db.query('SELECT code,description,tax_rule_code,default_price_paise FROM service_catalog WHERE tenant_id=$1 AND code=$2 AND active',
@@ -1406,6 +1742,30 @@ export class Store {
           id: randomUUID(), service_code: service.code, description: service.description,
           sac_hsn: rule.sac_hsn, quantity: extra.quantity, unit_price_paise: service.default_price_paise, tax_rate_bps: rule.rate_bps, ...totals,
         });
+      }
+      for (const packageInput of input.packages) {
+        const packageRow=(await db.query('SELECT default_price_paise FROM service_catalog WHERE tenant_id=$1 AND code=$2 AND active',
+          [scope.tenant_id,packageInput.code])).rows[0] as { default_price_paise:number }|undefined;
+        if (!packageRow) throw new UnprocessableEntityException(`Unknown IPD package: ${packageInput.code}`);
+        const components=(await db.query(`SELECT item_type,description,sac_hsn,tax_rule_code,allocated_amount_paise FROM package_component
+          WHERE tenant_id=$1 AND package_code=$2 AND active ORDER BY item_type,id`,[scope.tenant_id,packageInput.code])).rows as
+          { item_type:string; description:string; sac_hsn:string; tax_rule_code:string; allocated_amount_paise:number }[];
+        try { validatePackageAllocations(Number(packageRow.default_price_paise),components.map(c=>({
+          item_type:c.item_type as 'ROOM'|'OT'|'SURGEON'|'LAB'|'PHARMA_IPD'|'RETAIL_CONSUMABLE',
+          allocated_amount_paise:Number(c.allocated_amount_paise),sac_hsn:c.sac_hsn,tax_rule_code:c.tax_rule_code,
+        }))); }
+        catch (error) { throw new UnprocessableEntityException(error instanceof Error?error.message:'Invalid package allocations'); }
+        for (const component of components) {
+          const rule=(await db.query(`SELECT sac_hsn,rate_bps FROM tax_rule WHERE tenant_id=$1 AND code=$2
+            AND effective_from<=$3 AND (effective_to IS NULL OR effective_to>=$3) ORDER BY effective_from DESC LIMIT 1`,
+            [scope.tenant_id,component.tax_rule_code,nowRow.d])).rows[0] as { sac_hsn:string; rate_bps:number }|undefined;
+          if (!rule) throw new UnprocessableEntityException(`Missing approved tax configuration for package component ${component.item_type}`);
+          const totals=lineTotals(packageInput.quantity,Number(component.allocated_amount_paise),rule.rate_bps);
+          subtotal+=totals.subtotal; tax+=totals.tax;
+          lines.push({id:randomUUID(),service_code:packageInput.code,description:`${packageInput.code} / ${component.item_type}: ${component.description}`,
+            sac_hsn:component.sac_hsn||rule.sac_hsn,quantity:packageInput.quantity,unit_price_paise:Number(component.allocated_amount_paise),
+            tax_rate_bps:rule.rate_bps,...totals});
+        }
       }
       const total = subtotal + tax;
       const invoiceId = randomUUID();

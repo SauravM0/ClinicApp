@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { prescriptionHtml, type PrescriptionData } from '../../src/apps/api/pdf';
+import { prescriptionHtml, renderPdf, type PrescriptionData } from '../../src/apps/api/pdf';
 
 const base: PrescriptionData = {
   clinic: { clinic: 'Alpha Clinic', branch: 'Alpha Central' },
@@ -15,6 +15,11 @@ const base: PrescriptionData = {
 };
 
 describe('prescription PDF HTML', () => {
+  it('renders PDF bytes with the configured browser', async () => {
+    const pdf = await renderPdf('<!doctype html><html><meta charset="utf-8"><body>Synthetic preview</body></html>');
+    expect(pdf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+  });
+
   it('watermarks an unsigned doctor preview', () => {
     const html = prescriptionHtml(base);
     expect(html).toContain('DRAFT — NOT VALID FOR DISPENSING');

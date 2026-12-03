@@ -38,6 +38,7 @@ let doctor2 = '';
 let billing = '';
 let pharmacist = '';
 let nurse = '';
+let clinicAdmin = '';
 let betaReception = '';
 let betaDoctor = '';
 
@@ -95,6 +96,7 @@ beforeAll(async () => {
   billing = await login('billing@alpha.test', 'A1');
   pharmacist = await login('pharmacist@alpha.test', 'A1');
   nurse = await login('nurse@alpha.test', 'A1');
+  clinicAdmin = await login('admin@alpha.test', 'A1');
   betaReception = await login('reception@beta.test', 'B1');
   betaDoctor = await login('doctor@beta.test', 'B1');
 });
@@ -485,6 +487,14 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
     expect(admitted.body.version).toBe(1);
     const admissionId = String(admitted.body.id);
 
+    const wardIssue=await call('POST',`/ipd/admissions/${admissionId}/indents`,nurse,{sku:'SYN-PARA',quantity:2},randomUUID());
+    expect(wardIssue.status).toBe(201);
+    expect(wardIssue.body.status).toBe('ISSUED');
+    const wardIndentId=String(wardIssue.body.id);
+    const wardReturn=await call('POST',`/ipd/indents/${wardIndentId}/return`,nurse,{quantity:1},randomUUID());
+    expect(wardReturn.status).toBe(201);
+    expect(wardReturn.body.returned_qty).toBe(1);
+
     // Duplicate admission into already occupied DLX-01 returns 409.
     const dupAdmit = await call(
       'POST',
@@ -613,6 +623,11 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
       await admin.query("UPDATE staff_user SET reg_no='SYN-ALPHA-0002' WHERE id=$1", [ALPHA_DOCTOR2_ID]);
     }
 
+    const blockedDischarge=await call('POST',`/ipd/admissions/${admissionId}/clinical-discharge`,doctor,dischargeBody,randomUUID());
+    expect(blockedDischarge.status).toBe(409);
+    const clearedIndent=await call('POST',`/ipd/indents/${wardIndentId}/clear`,nurse,{},randomUUID());
+    expect(clearedIndent.status).toBe(201);
+
     const discharged = await call(
       'POST',
       `/ipd/admissions/${admissionId}/clinical-discharge`,
@@ -670,7 +685,7 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
       tax: number;
       total: number;
     }[];
-    expect(billLines).toHaveLength(2);
+    expect(billLines).toHaveLength(3);
     expect(billLines[0]).toMatchObject({
       service_code: 'IPD_ROOM_NON_ICU_5',
       tax_rate_bps: 500,
@@ -689,10 +704,11 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
       tax: 0,
       total: 1_200_000,
     });
+    expect(billLines[2]).toMatchObject({service_code:'IPD_PHARMA_COMPOSITE',tax_rate_bps:0,quantity:1,unit_price_paise:10_000,subtotal:10_000,tax:0,total:10_000});
     expect(finalBill.body).toMatchObject({
-      subtotal_paise: 1_850_000,
+      subtotal_paise: 1_860_000,
       tax_paise: 32_500,
-      total_paise: 1_882_500,
+      total_paise: 1_892_500,
     });
 
     const finalized = await call(
@@ -709,7 +725,7 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
       'POST',
       '/payments/cash',
       billing,
-      { invoice_id: finalInvoiceId, amount_paise: 1_882_500 },
+      { invoice_id: finalInvoiceId, amount_paise: 1_892_500 },
       randomUUID(),
     );
     expect(cash.status).toBe(201);
@@ -780,5 +796,78 @@ describe('Sprint 2 Cycle 3 bugfixes and Sprint 3 Cycle 1 IPD workflows on real P
     expect(
       (await call('POST', `/ipd/beds/${BETA_GEN_BED_ID}/clean`, nurse, { target_status: 'MAINTENANCE' }, randomUUID())).status,
     ).toBe(404);
+  });
+
+  it('NHCX cashless: prepares encrypted claim bundle, applies adjudication and UTR settlement, then completes discharge', async () => {
+    const patient=await call('POST','/patients',reception,{name:'Synthetic Cashless Patient',gender:'female'},randomUUID());
+    expect(patient.status).toBe(201);
+    const admission=await call('POST','/ipd/admissions',nurse,{patient_id:patient.body.id,doctor_id:ALPHA_DOCTOR_ID,
+      bed_id:ALPHA_DLX_BED_ID,admission_reason:'Synthetic cashless admission'},randomUUID());
+    expect(admission.status).toBe(201);
+    const admissionId=String(admission.body.id);
+    const discharged=await call('POST',`/ipd/admissions/${admissionId}/clinical-discharge`,doctor,{
+      expected_version:1,discharge_summary:{final_diagnosis:'Synthetic condition',hospital_course:'Observed and stable',discharge_advice:'Routine follow-up'},
+    },randomUUID());
+    expect(discharged.status).toBe(201);
+    const bill=await call('POST',`/ipd/admissions/${admissionId}/bill`,billing,{mode:'FINAL',packages:[{code:'PKG_DAYCARE_OT',quantity:1}]},randomUUID());
+    expect(bill.status).toBe(201);
+    expect((bill.body.lines as Json[]).filter(line=>String(line.description).includes('PKG_DAYCARE_OT /'))).toHaveLength(4);
+    expect((bill.body.lines as Json[]).find(line=>String(line.description).includes('RETAIL_CONSUMABLE'))?.tax_rate_bps).toBe(500);
+    const invoiceId=String(bill.body.id);
+    const finalized=await call('POST',`/invoices/${invoiceId}/finalize`,billing,{expected_version:1},randomUUID());
+    expect(finalized.status).toBe(201);
+    const claim=await call('POST',`/ipd/admissions/${admissionId}/tpa-submit`,billing,
+      {insurer_name:'Synthetic Health Insurer',policy_no:'SYN-POLICY-0001',claim_use:'claim'},randomUUID());
+    expect(claim.status).toBe(201);
+    const claimId=String(claim.body.id);
+    expect(claim.body.claim_bundle.meta.profile[0]).toContain('/ClaimBundle');
+    const stored=(await admin.query('SELECT claim_bundle FROM tpa_claim_ledger WHERE id=$1',[claimId])).rows[0].claim_bundle as Record<string,unknown>;
+    expect(JSON.stringify(stored)).not.toContain('Synthetic Cashless Patient');
+    const listed=await call('GET',`/ipd/admissions/${admissionId}/claims`,billing);
+    expect(listed.status).toBe(200);
+    expect(listed.body[0].claim_bundle.resourceType).toBe('Bundle');
+    const total=Number(finalized.body.total_paise);
+    const adjudicated=await call('POST',`/ipd/claims/${claimId}/adjudicate`,billing,
+      {decision:'APPROVED',approved_paise:total},randomUUID());
+    expect(adjudicated.status).toBe(201);
+    const settlement=await call('POST',`/ipd/claims/${claimId}/settle`,billing,
+      {utr_no:'SYNTHETIC-UTR-0001',net_settled_paise:total},randomUUID());
+    expect(settlement.status).toBe(201);
+    expect(settlement.body.invoice.status).toBe('PAID');
+    const current=(await call('GET','/ipd/admissions',nurse)).body.find((row:Json)=>row.id===admissionId);
+    expect(current.status).toBe('BILL_SETTLED');
+    const complete=await call('POST',`/ipd/admissions/${admissionId}/discharge-complete`,nurse,
+      {expected_version:current.version},randomUUID());
+    expect(complete.status).toBe(201);
+    expect(complete.body.status).toBe('DISCHARGED');
+  });
+
+  it('enterprise controls are branch scoped, audited, versioned, and enforced on module writes', async () => {
+    const initial=await call('GET','/modules',clinicAdmin);
+    expect(initial.status).toBe(200);
+    expect(initial.body).toEqual(expect.arrayContaining([
+      expect.objectContaining({module_key:'PHARMACY',enabled:true,config_version:0}),
+      expect.objectContaining({module_key:'LAB',enabled:true,config_version:0}),
+    ]));
+    expect((await call('POST','/admin/modules/PHARMACY',reception,{enabled:false,expected_version:0},randomUUID())).status).toBe(403);
+    const key=randomUUID();
+    const disabled=await call('POST','/admin/modules/PHARMACY',clinicAdmin,{enabled:false,expected_version:0},key);
+    expect(disabled.status).toBe(201);
+    expect(disabled.body).toMatchObject({module_key:'PHARMACY',enabled:false,config_version:1});
+    expect(await call('POST','/admin/modules/PHARMACY',clinicAdmin,{enabled:false,expected_version:0},key)).toMatchObject(disabled);
+    const blocked=await call('POST','/pharmacy/batches',pharmacist,
+      {sku:'SYN-PARA',batch_no:'SYN-MODULE-001',expiry_date:istDate(90),mrp_paise:10000,purchase_paise:5000,quantity:1},randomUUID());
+    expect(blocked.status).toBe(403);
+    expect((await call('GET','/modules',reception)).body).toEqual(expect.arrayContaining([
+      expect.objectContaining({module_key:'PHARMACY',enabled:false,config_version:1}),
+    ]));
+    const adminA2=await login('admin@alpha.test','A2');
+    expect((await call('GET','/modules',adminA2)).body).toEqual(expect.arrayContaining([
+      expect.objectContaining({module_key:'PHARMACY',enabled:true,config_version:0}),
+    ]));
+    expect((await call('POST','/admin/modules/PHARMACY',clinicAdmin,{enabled:true,expected_version:0},randomUUID())).status).toBe(409);
+    const enabled=await call('POST','/admin/modules/PHARMACY',clinicAdmin,{enabled:true,expected_version:1},randomUUID());
+    expect(enabled.status).toBe(201);
+    expect(enabled.body).toMatchObject({enabled:true,config_version:2});
   });
 });

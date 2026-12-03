@@ -1,0 +1,81 @@
+name: clinic-foundation-prod
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: clinic
+      POSTGRES_USER: clinic_owner
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?Set DB_OWNER_PASSWORD}
+    volumes:
+      - clinic_pg_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic_owner -d clinic"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - clinic_valkey_prod:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      DATABASE_ADMIN_URL: postgresql://clinic_owner:${DB_OWNER_PASSWORD}@postgres:5432/clinic
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD}
+      TENANT_KEK_MASTER: ${TENANT_KEK_MASTER:?Set TENANT_KEK_MASTER}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?Set DEMO_PASSWORD}
+    command: ["node", "scripts/setup.mjs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: 4100
+      DATABASE_URL: postgresql://clinic_app:${DB_APP_PASSWORD}@postgres:5432/clinic
+      TENANT_KEK_MASTER: ${TENANT_KEK_MASTER}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3100}
+      GLITCHTIP_DSN: ${GLITCHTIP_DSN:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${API_PUBLIC_PORT:-4100}:4100"
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4100}
+        NEXT_PUBLIC_GLITCHTIP_DSN: ${NEXT_PUBLIC_GLITCHTIP_DSN:-}
+        NEXT_PUBLIC_UMAMI_SCRIPT_URL: ${NEXT_PUBLIC_UMAMI_SCRIPT_URL:-}
+        NEXT_PUBLIC_UMAMI_WEBSITE_ID: ${NEXT_PUBLIC_UMAMI_WEBSITE_ID:-}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_PUBLIC_PORT:-3100}:3100"
+    restart: unless-stopped
+
+volumes:
+  clinic_pg_prod:
+  clinic_valkey_prod:

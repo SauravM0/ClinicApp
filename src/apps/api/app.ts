@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { getDisplayString } from '@medplum/core';
 import { Store, type PatientScope, type Scope } from './store';
+import { reportErrorToGlitchTip } from '../../packages/observability/glitchtip';
 import { patientInput, appointmentInput, toFhirPatient } from '../../packages/contracts/registration';
 import { addendumInput, checkInInput, draftInput, reassignInput, signInput, transitionInput } from '../../packages/contracts/consultation';
 import { cashPaymentInput, finalizeInput, invoiceInput, orderInput } from '../../packages/contracts/billing';
@@ -27,7 +28,12 @@ import {
   marInput,
   marUpdateInput,
   transferBedInput,
+  wardIndentClearInput,
+  wardIndentInput,
+  wardIndentReturnInput,
 } from '../../packages/contracts/ipd';
+import { dischargeCompleteInput, tpaAdjudicateInput, tpaSettleInput, tpaSubmitInput } from '../../packages/contracts/nhcx';
+import { branchModuleKeys } from '../../packages/contracts/enterprise-modules';
 type ScopedRequest = Request & { scope: Scope; patientScope?: PatientScope; requestId: string };
 type PatientRequest = Request & { patientScope: PatientScope; requestId: string };
 function key(req: Request) {
@@ -70,6 +76,9 @@ class SafeErrors implements ExceptionFilter {
     const res = host.switchToHttp().getResponse<Response>();
     const req = host.switchToHttp().getRequest<ScopedRequest>();
     const status = error instanceof ZodError ? 400 : error instanceof HttpException ? error.getStatus() : 500;
+    if (status >= 500) {
+      void reportErrorToGlitchTip(error, { service: 'clinic-api', platform: 'node', requestId: req.requestId, method: req.method, route: req.path });
+    }
     res.status(status).json({ statusCode: status, message: error instanceof ZodError ? 'Invalid request fields' : error instanceof HttpException ? error.message : 'Request failed', requestId: req.requestId });
   }
 }
@@ -83,6 +92,10 @@ class ClinicController {
   }
   @Post('auth/logout') logout(@Req() req: ScopedRequest) { return this.store.logout(req.scope); }
   @Get('context') context(@Req() req: ScopedRequest) { return this.store.context(req.scope); }
+  @Get('modules') branchModules(@Req() req: ScopedRequest) { return this.store.branchModules(req.scope); }
+  @Post('admin/modules/:key') updateBranchModule(@Req() req: ScopedRequest,@Param('key') moduleKey: string,@Body() body: unknown) {
+    return this.store.updateBranchModule(req.scope,z.enum(branchModuleKeys).parse(moduleKey),body,key(req),req.requestId);
+  }
   @Get('patients') patients(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('q') q?: string,@Query('limit') limit?: string,@Query('offset') offset?: string) {
     const search = typeof q === 'string' && q.trim() ? q.trim().slice(0,80) : undefined;
     const page = pageParams(limit,offset);
@@ -241,8 +254,36 @@ class ClinicController {
   @Post('ipd/admissions/:id/clinical-discharge') clinicalDischarge(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
     return this.store.clinicalDischarge(req.scope,z.uuid().parse(id),clinicalDischargeInput.parse(body),key(req),req.requestId);
   }
+  @Get('ipd/admissions/:id/indents') wardIndents(@Req() req: ScopedRequest,@Param('id') id: string) {
+    return this.store.wardIndents(req.scope,z.uuid().parse(id));
+  }
+  @Post('ipd/admissions/:id/indents') issueWardIndent(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.issueWardIndent(req.scope,z.uuid().parse(id),wardIndentInput.parse(body),key(req),req.requestId);
+  }
+  @Post('ipd/indents/:id/return') returnWardIndent(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.returnWardIndent(req.scope,z.uuid().parse(id),wardIndentReturnInput.parse(body),key(req),req.requestId);
+  }
+  @Post('ipd/indents/:id/clear') clearWardIndent(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    wardIndentClearInput.parse(body);
+    return this.store.clearWardIndent(req.scope,z.uuid().parse(id),key(req),req.requestId);
+  }
   @Post('ipd/admissions/:id/bill') billAdmission(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
     return this.store.billAdmission(req.scope,z.uuid().parse(id),ipdBillInput.parse(body),key(req),req.requestId);
+  }
+  @Get('ipd/admissions/:id/claims') tpaClaims(@Req() req: ScopedRequest,@Param('id') id: string) {
+    return this.store.tpaClaims(req.scope,z.uuid().parse(id));
+  }
+  @Post('ipd/admissions/:id/tpa-submit') submitTpaClaim(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.submitTpaClaim(req.scope,z.uuid().parse(id),tpaSubmitInput.parse(body),key(req),req.requestId);
+  }
+  @Post('ipd/claims/:id/adjudicate') adjudicateTpaClaim(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.adjudicateTpaClaim(req.scope,z.uuid().parse(id),tpaAdjudicateInput.parse(body),key(req),req.requestId);
+  }
+  @Post('ipd/claims/:id/settle') settleTpaClaim(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.settleTpaClaim(req.scope,z.uuid().parse(id),tpaSettleInput.parse(body),key(req),req.requestId);
+  }
+  @Post('ipd/admissions/:id/discharge-complete') completeDischarge(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.completeDischarge(req.scope,z.uuid().parse(id),dischargeCompleteInput.parse(body),key(req),req.requestId);
   }
   @Post('ipd/beds/:id/clean') cleanBed(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
     return this.store.cleanBed(req.scope,z.uuid().parse(id),bedCleanInput.parse(body),key(req),req.requestId);
@@ -302,7 +343,11 @@ export async function createApp() {
   const app = await NestFactory.create(AppModule, { logger: false, bodyParser: false });
   // Preserve the raw bytes so provider webhook HMAC signatures can be verified.
   app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as { rawBody?: Buffer }).rawBody = buf; } }));
-  app.enableCors({ origin: ['http://localhost:3100','http://127.0.0.1:3100'], allowedHeaders:['Content-Type','Authorization','Idempotency-Key','X-Payment-Signature'], exposedHeaders:['X-Total-Count','X-Limit','X-Offset','X-Next-Offset'], methods:['GET','POST','PUT','OPTIONS'] });
+  const corsOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:3100,http://127.0.0.1:3100')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
+  app.enableCors({ origin: corsOrigins, allowedHeaders:['Content-Type','Authorization','Idempotency-Key','X-Payment-Signature'], exposedHeaders:['X-Total-Count','X-Limit','X-Offset','X-Next-Offset'], methods:['GET','POST','PUT','OPTIONS'] });
   app.useGlobalFilters(new SafeErrors());
   const store = app.get(Store);
   const attempts = new Map<string,{ count:number; until:number }>();

@@ -38,7 +38,7 @@ try {
   }
   if (test) {
     if ((await db.query('SELECT current_database() AS name')).rows[0].name !== 'clinic_test') throw new Error('Refusing fixture reset outside clinic_test');
-    await db.query('TRUNCATE tpa_claim_ledger,doctor_payout,withholding_rule,package_component,ipd_advance,ward_indent_line,ward_indent,nursing_mar,admission_bed_stay,admission,bed,ward,lab_critical_alert,lab_result,lab_order,lab_test_catalog,dispense_line,dispense,stock_ledger,return_quarantine,pharmacy_batch,pharmacy_item,webhook_inbox,refund,credit_note,payment_allocation,payment,invoice_line,invoice,document_sequence,service_catalog,tax_rule,clinical_document_addendum,clinical_document_version,clinical_document,visit,outbox_event,abdm_care_context,abha_verification,consent_event,patient_guardian_link,patient_session,patient_otp_challenge,idempotency_result,audit_event,appointment,patient,staff_session,membership,staff_user,tenant_key,branch,tenant CASCADE');
+    await db.query('TRUNCATE branch_module_config,tpa_claim_ledger,doctor_payout,withholding_rule,package_component,ipd_advance,ward_indent_line,ward_indent,nursing_mar,admission_bed_stay,admission,bed,ward,lab_critical_alert,lab_result,lab_order,lab_test_catalog,dispense_line,dispense,stock_ledger,return_quarantine,pharmacy_batch,pharmacy_item,webhook_inbox,refund,credit_note,payment_allocation,payment,invoice_line,invoice,document_sequence,service_catalog,tax_rule,clinical_document_addendum,clinical_document_version,clinical_document,visit,outbox_event,abdm_care_context,abha_verification,consent_event,patient_guardian_link,patient_session,patient_otp_challenge,idempotency_result,audit_event,appointment,patient,staff_session,membership,staff_user,tenant_key,branch,tenant CASCADE');
   }
   const tenants = [['10000000-0000-4000-8000-000000000001','Alpha Clinic','ALPHA'],['20000000-0000-4000-8000-000000000001','Beta Clinic','BETA']];
   for (const t of tenants) await db.query('INSERT INTO tenant(id,name,code) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING', t);
@@ -88,6 +88,7 @@ try {
     ['10000000-0000-4000-8000-000000000105','lab@alpha.test','Alpha lab technician','lab_tech',null],
     ['10000000-0000-4000-8000-000000000106','pharmacist@alpha.test','Alpha pharmacist','pharmacist',null],
     ['10000000-0000-4000-8000-000000000107','nurse@alpha.test','Alpha nurse','nurse',null],
+    ['10000000-0000-4000-8000-000000000108','admin@alpha.test','Alpha clinic administrator','admin',null],
     ['20000000-0000-4000-8000-000000000101','reception@beta.test','Beta reception','reception',null],
     ['20000000-0000-4000-8000-000000000102','doctor@beta.test','Dr. Synthetic Beta','doctor','SYN-BETA-0001'],
   ];

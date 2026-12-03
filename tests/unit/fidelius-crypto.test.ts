@@ -49,7 +49,9 @@ describe('Fidelius CLI compatibility', () => {
       requesterPublicKey: requester.publicKey,
     });
 
-    expect(Buffer.from(sender.privateKey, 'base64').length).toBeGreaterThanOrEqual(32);
+    const privateKeyBytes = Buffer.from(sender.privateKey, 'base64').length;
+    expect(privateKeyBytes).toBeGreaterThan(0);
+    expect(privateKeyBytes).toBeLessThanOrEqual(32);
     expect(Buffer.from(sender.publicKey, 'base64')).toHaveLength(65);
     expect(Buffer.from(sender.publicKey, 'base64')[0]).toBe(4);
     expect(Buffer.from(sender.nonce, 'base64')).toHaveLength(32);

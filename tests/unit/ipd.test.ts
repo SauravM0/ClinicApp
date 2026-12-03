@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { bedStayTaxRuleCode, calculateBillableDays } from '../../src/packages/contracts/ipd';
+import { bedStayTaxRuleCode, calculateBillableDays, calculateConsolidatedStayDays } from '../../src/packages/contracts/ipd';
 import {
   decryptPhi,
   encryptPhi,
@@ -52,6 +52,23 @@ describe('IPD billable days and GST tax rule classification', () => {
 
     expect(() => bedStayTaxRuleCode('GENERAL', -1)).toThrow('Daily tariff must be a non-negative integer in paise');
     expect(() => bedStayTaxRuleCode('GENERAL', 100.5)).toThrow('Daily tariff must be a non-negative integer in paise');
+  });
+
+  it('bills a same-IST-day bed transfer once using the highest tariff stay', () => {
+    const days = calculateConsolidatedStayDays([
+      { id: 'general', daily_tariff_paise: 250_000, started_at: '2026-04-01T09:00:00+05:30', ended_at: '2026-04-01T13:00:00+05:30' },
+      { id: 'icu', daily_tariff_paise: 1_200_000, started_at: '2026-04-01T13:00:00+05:30', ended_at: '2026-04-01T20:00:00+05:30' },
+    ]);
+    expect([...days]).toEqual([['general', 0], ['icu', 1]]);
+  });
+
+  it('consolidates a multi-day stay without double counting transfer dates', () => {
+    const days = calculateConsolidatedStayDays([
+      { id: 'first', daily_tariff_paise: 650_000, started_at: '2026-04-01T10:00:00+05:30', ended_at: '2026-04-02T12:00:00+05:30' },
+      { id: 'second', daily_tariff_paise: 250_000, started_at: '2026-04-02T12:00:00+05:30', ended_at: '2026-04-04T12:00:00+05:30' },
+    ]);
+    expect([...days]).toEqual([['first', 1], ['second', 2]]);
+    expect([...days.values()].reduce((sum, value) => sum + value, 0)).toBe(3);
   });
 });
 

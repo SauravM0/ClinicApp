@@ -1,11 +1,6 @@
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { chromium } from 'playwright';
 
-const CHROME = process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const CHROME = process.env.CHROME_PATH ?? process.env.BROWSER_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 
 const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, ch => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as Record<string, string>
@@ -94,28 +89,13 @@ Synthetic local prototype · ABHA verification and ABDM exchange are not connect
 }
 
 export async function renderPdf(html: string): Promise<Buffer> {
-  const dir = await mkdtemp(join(tmpdir(), 'clinic-rx-'));
-  const htmlPath = join(dir, 'rx.html');
-  const pdfPath = join(dir, 'rx.pdf');
-  const profileDir = join(dir, 'chrome-profile');
+  const browser = await chromium.launch({ headless: true, executablePath: CHROME, timeout: 30_000 });
   try {
-    await writeFile(htmlPath, html, 'utf8');
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(CHROME, [
-        '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-        `--user-data-dir=${profileDir}`, '--no-pdf-header-footer',
-        `--print-to-pdf=${pdfPath}`, pathToFileURL(htmlPath).href,
-      ], { stdio: 'ignore' });
-      const timer = setTimeout(() => { child.kill(); reject(new Error('PDF rendering timed out')); }, 30000);
-      child.on('error', error => { clearTimeout(timer); reject(error); });
-      child.on('exit', () => {
-        clearTimeout(timer);
-        if (existsSync(pdfPath)) resolve(); else reject(new Error('PDF renderer produced no output'));
-      });
-    });
-    return await readFile(pdfPath);
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: 'load', timeout: 15_000 });
+    return await page.pdf({ format: 'A4', printBackground: true });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await browser.close();
   }
 }
 

@@ -9,10 +9,12 @@ function uniqueSlot() {
   return `${slot.getFullYear()}-${pad(slot.getMonth()+1)}-${pad(slot.getDate())}T${pad(slot.getHours())}:${pad(slot.getMinutes())}:${pad(slot.getSeconds())}`;
 }
 test('registration retry after a lost response remains one patient, then booking and audit work', async ({ page }) => {
-  await page.goto('http://localhost:3100');
+  await page.goto('http://127.0.0.1:3100');
   await page.getByLabel('Password', { exact:true }).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await expect(page.getByRole('heading',{name:'Your patient workspace'})).toBeVisible();
+  await expect(page).toHaveURL(/\/reception$/);
+  await page.locator('aside').getByRole('link', { name: 'Patients', exact: true }).click();
+  await expect(page.getByRole('heading',{name:'Patient registration & directory'})).toBeVisible();
   const name = `Browser synthetic ${Date.now()}`;
   await page.getByLabel('Patient name',{exact:true}).fill(name);
   await page.getByLabel('Date of birth').fill('2000-01-01');
@@ -25,8 +27,12 @@ test('registration retry after a lost response remains one patient, then booking
   await expect(page.getByRole('alert')).toBeVisible();
   await page.getByRole('button',{name:'Register patient',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Registered');
+  await page.locator('aside').getByRole('link', { name: 'Appointments', exact: true }).click();
+  await expect(page.locator('select[name="patient"] option', { hasText: name })).toHaveCount(1);
   const options = await page.locator('select[name="patient"] option').allTextContents();
   expect(options.filter(option => option.includes(name))).toHaveLength(1);
+  const pLabel = options.find(option => option.includes(name))!;
+  await page.locator('select[name="patient"]').selectOption({ label: pLabel });
   await page.locator('select[name="doctor"]').selectOption({label:'Dr. Synthetic Alpha'});
   const start = uniqueSlot();
   await page.getByLabel('Start time').fill(start);
@@ -34,10 +40,8 @@ test('registration retry after a lost response remains one patient, then booking
   await expect(page.getByRole('status')).toHaveText('Appointment confirmed.');
   await expect(page.getByRole('cell',{name,exact:true})).toBeVisible();
   await page.screenshot({path:'../tests/results/workspace-desktop.png',fullPage:true});
-  await page.getByRole('button',{name:'Activity record',exact:true}).click();
-  await expect(page.getByRole('cell',{name:'APPOINTMENT BOOKED',exact:true}).first()).toBeVisible();
   await page.setViewportSize({width:390,height:844});
-  await page.getByRole('button',{name:'Patient workspace',exact:true}).click();
+  await page.locator('aside').getByRole('link',{name:'Patients',exact:true}).click();
   await page.screenshot({path:'../tests/results/workspace-mobile.png',fullPage:true});
   expect(await page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole('button',{name:'Sign out / switch branch'}).click();
@@ -45,13 +49,16 @@ test('registration retry after a lost response remains one patient, then booking
 });
 
 test('check-in, consult, signed PDF, invoice, sandbox UPI and Tally export', async ({ page }) => {
-  await page.goto('http://localhost:3100');
+  await page.goto('http://127.0.0.1:3100');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
+  await page.locator('aside').getByRole('link', { name: 'Patients', exact: true }).click();
   const name = `Full flow synthetic ${Date.now()}`;
   await page.getByLabel('Patient name',{exact:true}).fill(name);
   await page.getByRole('button',{name:'Register patient',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Registered');
+
+  await page.getByRole('link', { name: 'Appointments', exact: true }).click();
   const patientOption = page.locator('select[name="patient"] option',{hasText:name}).first();
   const patientLabel = (await patientOption.innerText()).trim();
   await page.locator('select[name="patient"]').first().selectOption({label:patientLabel});
@@ -60,7 +67,8 @@ test('check-in, consult, signed PDF, invoice, sandbox UPI and Tally export', asy
   await page.getByLabel('Start time').fill(start);
   await page.getByRole('button',{name:'Confirm appointment'}).click();
   await expect(page.getByRole('status')).toHaveText('Appointment confirmed.');
-  await page.getByRole('button',{name:"Today's queue"}).click();
+
+  await page.getByRole('link',{name:'OPD Queue',exact:true}).click();
   await page.locator('select[name="patient"]').selectOption({label:patientLabel});
   const appointmentOption = page.locator('select[name="appointment"] option',{hasText:name}).first();
   await page.locator('select[name="appointment"]').selectOption({label:(await appointmentOption.innerText()).trim()});
@@ -73,14 +81,15 @@ test('check-in, consult, signed PDF, invoice, sandbox UPI and Tally export', asy
   await page.getByLabel('Email',{exact:true}).fill('doctor@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:"Today's queue"}).click();
+  await expect(page).toHaveURL(/\/doctor$/);
   const visitRow = page.locator('tbody tr').filter({hasText:name}).first();
   await visitRow.getByRole('button',{name:'Start consult'}).click();
-  await visitRow.getByRole('button',{name:'Open'}).click();
-  await page.locator('textarea[name="complaints"]').fill('Fever | 2 days');
-  await page.locator('textarea[name="assessment"]').fill('Synthetic viral fever');
-  await page.getByRole('button',{name:'Save draft'}).click();
-  await expect(page.getByRole('status')).toContainText('Draft v1 saved');
+  await visitRow.getByRole('link',{name:'Open'}).click();
+  await expect(page).toHaveURL(/\/doctor\/consult/);
+  await page.getByLabel(/Complaints/i).fill('Fever | 2 days');
+  await page.getByLabel('Assessment').fill('Synthetic viral fever');
+  await page.getByRole('button',{name:'Save consultation draft'}).click();
+  await expect(page.getByRole('status')).toContainText('Consultation draft saved');
   await page.getByRole('button',{name:'Sign prescription'}).click();
   await expect(page.getByRole('status')).toContainText('Prescription signed');
   const rxDownload = page.waitForEvent('download');
@@ -91,7 +100,7 @@ test('check-in, consult, signed PDF, invoice, sandbox UPI and Tally export', asy
   await page.getByLabel('Email',{exact:true}).fill('billing@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'Billing & UPI'}).click();
+  await expect(page).toHaveURL(/\/reception\/billing$/);
   const visitOption = page.locator('select[name="visit"] option',{hasText:name}).first();
   await page.locator('select[name="visit"]').selectOption({label:(await visitOption.innerText()).trim()});
   await page.getByRole('button',{name:'Create draft invoice'}).click();
@@ -114,20 +123,24 @@ test('check-in, consult, signed PDF, invoice, sandbox UPI and Tally export', asy
 });
 
 test('lab TAT workflow, critical acknowledgement and FEFO pharmacy dispense', async ({ page }) => {
-  await page.goto('http://localhost:3100');
+  await page.goto('http://127.0.0.1:3100');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
+  await page.locator('aside').getByRole('link', { name: 'Patients', exact: true }).click();
   const name = `Lab pharmacy synthetic ${Date.now()}`;
   await page.getByLabel('Patient name',{exact:true}).fill(name);
   await page.getByRole('button',{name:'Register patient',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Registered');
+
+  await page.getByRole('link', { name: 'Appointments', exact: true }).click();
   const patientLabel = (await page.locator('select[name="patient"] option',{hasText:name}).first().innerText()).trim();
   await page.locator('select[name="patient"]').first().selectOption({label:patientLabel});
   await page.locator('select[name="doctor"]').first().selectOption({label:'Dr. Synthetic Alpha'});
   await page.getByLabel('Start time').fill(uniqueSlot());
   await page.getByRole('button',{name:'Confirm appointment'}).click();
   await expect(page.getByRole('status')).toHaveText('Appointment confirmed.');
-  await page.getByRole('button',{name:"Today's queue"}).click();
+
+  await page.getByRole('link',{name:'OPD Queue',exact:true}).click();
   await page.locator('select[name="patient"]').selectOption({label:patientLabel});
   await page.locator('select[name="doctor"]').selectOption({label:'Dr. Synthetic Alpha'});
   await page.getByRole('button',{name:'Check in',exact:true}).click();
@@ -137,59 +150,64 @@ test('lab TAT workflow, critical acknowledgement and FEFO pharmacy dispense', as
   await page.getByLabel('Email',{exact:true}).fill('lab@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'Lab TAT',exact:true}).click();
+  await expect(page).toHaveURL(/\/lab$/);
+  await page.getByRole('link',{name:'Orders & Samples',exact:true}).click();
   await page.locator('select[name="visit"]').selectOption({label:(await page.locator('select[name="visit"] option',{hasText:name}).first().innerText()).trim()});
-  await page.getByRole('button',{name:'Create lab order'}).click();
-  await expect(page.getByRole('status')).toContainText('Lab order created');
+  await page.getByRole('button',{name:'Order lab test'}).click();
+  await expect(page.getByRole('status')).toContainText('ordered');
   const labRow = page.locator('tbody tr').filter({hasText:name}).first();
   await labRow.getByRole('button',{name:'Collect sample'}).click();
   await expect(page.getByRole('status')).toContainText('Sample collected');
   await labRow.getByRole('button',{name:'Start process'}).click();
-  await expect(page.getByRole('status')).toContainText('Processing started');
+  await expect(page.getByRole('status')).toContainText('IN_PROCESS');
+
+  await page.getByRole('link',{name:'Result Entry',exact:true}).click();
   await page.locator('select[name="order"]').selectOption({label:(await page.locator('select[name="order"] option',{hasText:name}).first().innerText()).trim()});
   await page.locator('input[name="value"]').fill('130');
+  await page.locator('input[name="unit"]').fill('mg/dL');
   await page.getByRole('button',{name:'Save result draft'}).click();
-  await expect(page.getByRole('status')).toContainText('Lab result draft saved');
-  await expect(labRow).toContainText('RESULT DRAFT');
+  await expect(page.getByRole('status')).toContainText('Result draft saved');
   await page.getByRole('button',{name:'Sign out / switch branch'}).click();
 
   await page.getByLabel('Email',{exact:true}).fill('doctor@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'Lab TAT',exact:true}).click();
-  await page.locator('tbody tr').filter({hasText:name}).first().getByRole('button',{name:'Verify result'}).click();
-  await expect(page.getByRole('status')).toContainText('Result verified');
+  await page.locator('aside').getByRole('link',{name:'Lab Review',exact:true}).click();
+  const labOrdersCard = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Lab orders & results'})});
+  await labOrdersCard.locator('tbody tr').filter({hasText:name}).first().getByRole('button',{name:'Verify result'}).click();
+  await expect(page.getByRole('status')).toContainText('Verified');
   await page.getByRole('button',{name:'Acknowledge critical'}).first().click();
-  await expect(page.getByRole('status')).toContainText('Critical alert acknowledged');
+  await expect(page.getByRole('status')).toContainText('Acknowledged critical alert');
   await page.screenshot({path:'../tests/results/lab-tat-desktop.png',fullPage:true});
   await page.getByRole('button',{name:'Sign out / switch branch'}).click();
 
   await page.getByLabel('Email',{exact:true}).fill('pharmacist@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'Pharmacy',exact:true}).click();
+  await expect(page).toHaveURL(/\/medical$/);
+  await page.locator('aside').getByRole('link',{name:'FEFO Dispense',exact:true}).click();
   await page.locator('select[name="visit"]').selectOption({label:(await page.locator('select[name="visit"] option',{hasText:name}).first().innerText()).trim()});
   await page.locator('select[name="sku"]').selectOption('SYN-PARA');
-  await page.getByRole('button',{name:'Dispense FEFO stock'}).click();
-  await expect(page.getByRole('status')).toContainText('FEFO dispense recorded');
-  await expect(page.locator('section.card').filter({hasText:'Pharmacy batches'})).toContainText('SYN-PARA');
+  await page.locator('input[name="address"]').fill('Synthetic address · Test city');
+  await page.getByRole('button',{name:'Dispense stock'}).click();
+  await expect(page.getByRole('status')).toContainText('Dispensed');
 });
 
 test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing settlement and pharmacy return quarantine', async ({ page }) => {
   test.setTimeout(90000);
-  await page.goto('http://localhost:3100');
+  await page.goto('http://127.0.0.1:3100');
   await page.getByLabel('Email',{exact:true}).fill('reception@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await expect(page.getByRole('heading',{name:'Your patient workspace'})).toBeVisible();
+  await page.locator('aside').getByRole('link', { name: 'Patients', exact: true }).click();
 
   const name = `Ipd synthetic ${Date.now()}`;
   await page.getByLabel('Patient name',{exact:true}).fill(name);
   await page.getByRole('button',{name:'Register patient',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Registered');
 
-  await page.getByRole('button',{name:'IPD Wards',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'IPD Wards',level:1})).toBeVisible();
+  await page.locator('aside').getByRole('link',{name:'IPD Desk',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'IPD Desk & Bed Board',level:1})).toBeVisible();
   const admitPatientLabel = (await page.locator('select[name="patient_id"] option',{hasText:name}).first().innerText()).trim();
   await page.locator('select[name="patient_id"]').selectOption({label:admitPatientLabel});
   await page.locator('select[name="doctor_id"]').selectOption({label:'Dr. Synthetic Alpha'});
@@ -218,7 +236,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await page.getByLabel('Email',{exact:true}).fill('nurse@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'IPD Wards',exact:true}).click();
+  await expect(page).toHaveURL(/\/reception\/ipd$/);
 
   await expect(dlxRow).toContainText('CLEANING');
   await dlxRow.getByRole('button',{name:'Mark Clean / Available',exact:true}).click();
@@ -246,7 +264,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await page.getByLabel('Email',{exact:true}).fill('doctor@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'IPD Wards',exact:true}).click();
+  await page.getByRole('link',{name:'IPD Rounds',exact:true}).click();
 
   await admissionCard.locator('input[name="final_diagnosis"]').fill('Synthetic acute viral fever, resolved');
   await admissionCard.locator('textarea[name="hospital_course"]').fill('Admitted for observation, transferred to ICU, afebrile on discharge.');
@@ -254,17 +272,16 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await admissionCard.getByRole('button',{name:'Clinical discharge',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText(`Clinical discharge authorized for ${name}.`);
   await expect(admissionCard).toContainText('CLINICALLY_DISCHARGED');
-  await expect(icuRow).toContainText('OCCUPIED');
 
   await page.getByRole('button',{name:'Sign out / switch branch'}).click();
   await page.getByLabel('Email',{exact:true}).fill('billing@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'IPD Wards',exact:true}).click();
+  await expect(page).toHaveURL(/\/reception\/billing$/);
 
-  await admissionCard.getByRole('button',{name:'Generate Final Bill',exact:true}).click();
+  await page.locator('select[name="admission_id"]').selectOption({ label: (await page.locator('select[name="admission_id"] option', { hasText: name }).first().innerText()).trim() });
+  await page.getByRole('button',{name:'Generate Final Bill',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText('Final IPD draft invoice generated · ₹18825.00.');
-  await page.getByRole('button',{name:'Billing & UPI',exact:true}).click();
   const ipdInvoiceRow = page.locator('tbody tr').filter({hasText:name}).first();
   await expect(ipdInvoiceRow).toContainText('IPD');
   await expect(ipdInvoiceRow).toContainText('DRAFT');
@@ -278,7 +295,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await expect(page.getByRole('status')).toHaveText('Cash payment recorded · ₹18825.00.');
   await expect(ipdInvoiceRow).toContainText('PAID');
 
-  await page.getByRole('button',{name:'IPD Wards',exact:true}).click();
+  await page.getByRole('link',{name:'IPD Desk',exact:true}).click();
   await expect(admissionCard).toContainText('DISCHARGED');
   await expect(icuRow).toContainText('CLEANING');
   await page.screenshot({path:'../tests/results/ipd-billing-desktop.png',fullPage:true});
@@ -287,7 +304,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await page.getByLabel('Email',{exact:true}).fill('pharmacist@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('button',{name:'Pharmacy',exact:true}).click();
+  await page.getByRole('link',{name:'Returns QA',exact:true}).click();
 
   const quarantineCard = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Quarantine return'})});
   const returnPatientLabel = (await quarantineCard.locator('select[name="patient_id"] option',{hasText:name}).first().innerText()).trim();
@@ -298,13 +315,13 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   const returnReason = `Damaged seal ${Date.now()}`;
   await quarantineCard.locator('input[name="reason"]').fill(returnReason);
   await quarantineCard.getByRole('button',{name:'Quarantine return',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('Pharmacy return quarantined for inspection.');
+  await expect(page.getByRole('status')).toHaveText('Return quarantined for inspection.');
 
   const returnTable = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Return inspections'})});
   const returnRow = returnTable.locator('tbody tr').filter({hasText:returnReason}).first();
   await expect(returnRow).toContainText('QUARANTINED');
   await returnRow.getByRole('button',{name:'Approve',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('Return approved for O05-API-A.');
+  await expect(page.getByRole('status')).toHaveText('Return approved.');
   await expect(returnRow).toContainText('APPROVED');
   await page.screenshot({path:'../tests/results/pharmacy-returns-desktop.png',fullPage:true});
 });

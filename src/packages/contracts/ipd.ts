@@ -72,6 +72,15 @@ export const bedCleanInput = z.strictObject({
   expected_version: z.number().int().min(1).optional(),
 });
 
+export const wardIndentInput = z.strictObject({
+  sku: z.string().trim().min(1).max(60).regex(/^[A-Za-z0-9_-]+$/),
+  quantity: z.number().int().positive().max(9999),
+});
+export const wardIndentReturnInput = z.strictObject({
+  quantity: z.number().int().positive().max(9999),
+});
+export const wardIndentClearInput = z.strictObject({});
+
 export type AdmitRequest = z.infer<typeof admitInput>;
 export type TransferBedRequest = z.infer<typeof transferBedInput>;
 export type MarCreateRequest = z.infer<typeof marInput>;

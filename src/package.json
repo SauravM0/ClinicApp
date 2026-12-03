@@ -26,6 +26,7 @@
     "@nestjs/platform-express": "12.6.3",
     "next": "16.4.6",
     "pg": "8.16.3",
+    "playwright": "1.65.1",
     "qrcode": "1.5.4",
     "react": "19.2.0",
     "react-dom": "19.2.0",
