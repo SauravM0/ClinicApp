@@ -2,16 +2,17 @@ import { ConflictException, Injectable, NotFoundException, UnauthorizedException
 import { Pool, types, type PoolClient } from 'pg';
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import type { Bundle as FhirBundle } from '@medplum/fhirtypes';
 import type { z } from 'zod';
-import { appointmentInput, patientInput } from '../../packages/contracts/registration';
+import { appointmentInput, patientInput, patientUpdateInput, rescheduleAppointmentInput, toFhirPatient } from '../../packages/contracts/registration';
 import { addendumInput, checkInInput, draftInput, reassignInput, signInput, transitionInput } from '../../packages/contracts/consultation';
 import { cashPaymentInput, finalizeInput, invoiceInput, lineTotals, orderInput, webhookInput } from '../../packages/contracts/billing';
-import { renderPrescriptionPdf } from './pdf';
+import { renderInvoicePdf, renderLabReportPdf, renderPrescriptionPdf } from './pdf';
 import { likeContains } from './sql';
 import { buildTallyXml } from './tally';
 import { buildNhcxClaimBundle, buildNhcxClaimResponse, buildNhcxPaymentNotice, validatePackageAllocations } from '../../packages/contracts/nhcx';
 import { buildAbdmBundle, type AbdmMedication } from '../../packages/contracts/abdm';
-import { fefoPickBatches, labSlaStatus, scheduleDispenseGuard, type FefoBatch } from '../../packages/contracts/lab-pharmacy';
+import { computeLabRangeFlag, fefoPickBatches, fefoPickBatchesPartial, labSlaStatus, scheduleDispenseGuard, type FefoBatch } from '../../packages/contracts/lab-pharmacy';
 import * as labOrderImport from '../../packages/contracts/lab-pharmacy';
 import {
   admitInput,
@@ -33,6 +34,11 @@ import { branchModuleKeys, branchModuleUpdateInput, moduleForOperation, type Bra
 
 
 const SYSTEM_USER_ID = '00000000-0000-4000-8000-000000000000';
+const normalizeClientIp = (ip: string | undefined): string => {
+  const raw = (ip ?? '').split(',')[0]?.trim() ?? '';
+  if (!raw) return 'unknown';
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+};
 const WEBHOOK_FALLBACK_SECRET = 'local-sandbox-webhook-secret';
 function webhookSecrets(): string[] {
   const configured = [process.env.PAYMENT_WEBHOOK_SECRET, process.env.PAYMENT_WEBHOOK_PREVIOUS_SECRET].filter((value): value is string => Boolean(value));
@@ -76,7 +82,10 @@ types.setTypeParser(1082, value => value);
 // Explicit operation -> allowed roles. Signing is reserved for the assigned doctor.
 const PERMISSIONS: Record<string, readonly string[]> = {
   PATIENT_REGISTERED: ['reception', 'admin'],
+  PATIENT_UPDATED: ['reception', 'admin'],
   APPOINTMENT_BOOKED: ['reception', 'admin'],
+  APPOINTMENT_RESCHEDULED: ['reception', 'admin'],
+  APPOINTMENT_CANCELLED: ['reception', 'admin'],
   VISIT_CHECKED_IN: ['reception', 'admin', 'doctor'],
   VISIT_TRANSITIONED: ['reception', 'admin', 'doctor'],
   CONSULT_DRAFT_SAVED: ['doctor'],
@@ -96,6 +105,7 @@ const PERMISSIONS: Record<string, readonly string[]> = {
   LAB_RESULT_DRAFTED: ['admin', 'doctor', 'lab_tech'],
   LAB_RESULT_VERIFIED: ['doctor'],
   LAB_CRITICAL_ACKNOWLEDGED: ['doctor'],
+  PHARMACY_ITEM_CREATED: ['admin', 'pharmacist'],
   PHARMACY_DISPENSED: ['admin', 'pharmacist'],
   PHARMACY_STOCK_RECEIVED: ['admin', 'pharmacist'],
   PHARMACY_RETURN_CREATED: ['admin', 'pharmacist'],
@@ -118,6 +128,11 @@ const PERMISSIONS: Record<string, readonly string[]> = {
   IPD_DISCHARGE_COMPLETED: ['billing', 'admin', 'reception', 'nurse'],
   DOCTOR_PAYOUT_RECORDED: ['billing', 'admin'],
   BRANCH_MODULE_UPDATED: ['admin'],
+  DOCTOR_ONBOARDED: ['admin'],
+  DOCTOR_UPDATED: ['admin'],
+  STAFF_ONBOARDED: ['admin'],
+  STAFF_UPDATED: ['admin'],
+  CLINIC_CONFIG_UPDATED: ['admin'],
 };
 
 const TRANSITIONS: Record<string, readonly string[]> = {
@@ -138,18 +153,156 @@ export class Store {
   }
   async onModuleDestroy() { await this.pool.end(); await this.adminPool?.end(); }
   async health() { await this.pool.query('SELECT 1'); return { status: 'ok', mode: 'local-synthetic-prototype' }; }
-  async login(email: string, password: string, branchCode: string) {
-    const result = await this.pool.query(`SELECT u.password_hash,u.id AS user_id,m.tenant_id,m.branch_id
+  async consumeLoginAttempt(ip: string, email: string): Promise<boolean> {
+    // Key strictly by (ip + email) so clinics behind a shared NAT IP never lock each other out.
+    const accountKey = digest(`login-account:${normalizeClientIp(ip)}:${email}`);
+    const result = await this.pool.query(`
+      WITH expired AS (
+        DELETE FROM login_rate_limit WHERE expires_at<=statement_timestamp() AND random()<0.01 RETURNING bucket_key
+      ), upserted AS (
+        INSERT INTO login_rate_limit(bucket_key,window_started_at,attempts,expires_at)
+        VALUES ($1::text,statement_timestamp(),1,statement_timestamp()+interval '15 minutes')
+        ON CONFLICT(bucket_key) DO UPDATE SET
+          attempts=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN 1 ELSE login_rate_limit.attempts+1 END,
+          window_started_at=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN statement_timestamp() ELSE login_rate_limit.window_started_at END,
+          expires_at=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN statement_timestamp()+interval '15 minutes' ELSE login_rate_limit.expires_at END
+        RETURNING attempts
+      )
+      SELECT (attempts <= 30) AS allowed FROM upserted`, [accountKey]);
+    return result.rows[0]?.allowed === true;
+  }
+  async clearLoginAttempts(ip: string, email: string): Promise<void> {
+    await this.pool.query('DELETE FROM login_rate_limit WHERE bucket_key=$1', [digest(`login-account:${normalizeClientIp(ip)}:${email}`)]);
+  }
+  async consumePatientOtpAttempt(ip: string, phone: string, action: 'request' | 'verify', markOnly = false): Promise<boolean> {
+    const bucketKey = digest(`patient-otp:${action}:${normalizeClientIp(ip)}:${phone}`);
+    if (markOnly) {
+      await this.pool.query(`
+        INSERT INTO login_rate_limit(bucket_key,window_started_at,attempts,expires_at)
+        VALUES ($1::text,statement_timestamp(),1,statement_timestamp()+interval '15 minutes')
+        ON CONFLICT(bucket_key) DO UPDATE SET
+          attempts=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN 1 ELSE login_rate_limit.attempts+1 END,
+          window_started_at=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN statement_timestamp() ELSE login_rate_limit.window_started_at END,
+          expires_at=CASE WHEN login_rate_limit.expires_at<=statement_timestamp() THEN statement_timestamp()+interval '15 minutes' ELSE login_rate_limit.expires_at END`,
+        [bucketKey]);
+      return true;
+    }
+    const existing = await this.pool.query('SELECT attempts FROM login_rate_limit WHERE bucket_key=$1 AND expires_at>statement_timestamp()', [bucketKey]);
+    return Number(existing.rows[0]?.attempts ?? 0) < 5;
+  }
+  async clearPatientOtpAttempt(ip: string, phone: string, action: 'request' | 'verify'): Promise<void> {
+    await this.pool.query('DELETE FROM login_rate_limit WHERE bucket_key=$1', [digest(`patient-otp:${action}:${normalizeClientIp(ip)}:${phone}`)]);
+  }
+  private async recordSecurityEvent(params: {
+    tenant_id: string;
+    branch_id?: string | null;
+    actor_id?: string | null;
+    actor_role?: string | null;
+    event_type: string;
+    target_email?: string | null;
+    client_ip?: string | null;
+    details?: Record<string, unknown>;
+    request_id: string;
+  }): Promise<void> {
+    const db = await this.pool.connect();
+    try {
+      await db.query('BEGIN');
+      await db.query("SELECT set_config('app.tenant_id',$1,true)", [params.tenant_id]);
+      await db.query(
+        `INSERT INTO security_audit_event(id,tenant_id,branch_id,actor_id,actor_role,event_type,target_email,client_ip,details,request_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)`,
+        [
+          randomUUID(),
+          params.tenant_id,
+          params.branch_id ?? null,
+          params.actor_id ?? null,
+          params.actor_role ?? null,
+          params.event_type,
+          params.target_email ?? null,
+          params.client_ip ? normalizeClientIp(params.client_ip) : null,
+          JSON.stringify(params.details ?? {}),
+          params.request_id,
+        ],
+      );
+      await db.query('COMMIT');
+    } catch {
+      await db.query('ROLLBACK').catch(() => undefined);
+    } finally {
+      db.release();
+    }
+  }
+  async login(email: string, password: string, branchCode: string, clientIp?: string, requestId: string = randomUUID()) {
+    const result = await this.pool.query(`SELECT u.password_hash,u.id AS user_id,m.tenant_id,m.branch_id,m.role
       FROM staff_user u JOIN membership m ON m.user_id=u.id JOIN branch b ON b.id=m.branch_id
       WHERE u.email=$1 AND u.active AND b.code=$2`, [email,branchCode]);
     const row = result.rows[0];
     const [salt, expected] = (row?.password_hash ?? `${'0'.repeat(32)}:${'0'.repeat(128)}`).split(':');
     const actual = await derive(password,salt,64) as Buffer;
-    if (!row || !timingSafeEqual(actual,Buffer.from(expected,'hex'))) throw new UnauthorizedException('Invalid credentials or branch');
+    if (!row || !timingSafeEqual(actual,Buffer.from(expected,'hex'))) {
+      if (row) {
+        await this.recordSecurityEvent({
+          tenant_id: row.tenant_id,
+          branch_id: row.branch_id,
+          actor_id: row.user_id,
+          actor_role: row.role,
+          event_type: 'LOGIN_FAILED',
+          target_email: email,
+          client_ip: clientIp,
+          request_id: requestId,
+        });
+      }
+      throw new UnauthorizedException('Invalid credentials or branch');
+    }
+    if (clientIp) await this.clearLoginAttempts(clientIp, email);
     const token = randomBytes(32).toString('base64url');
-    await this.pool.query(`INSERT INTO staff_session(token_hash,user_id,tenant_id,branch_id,expires_at)
-      VALUES($1,$2,$3,$4,now()+interval '8 hours')`,[digest(token),row.user_id,row.tenant_id,row.branch_id]);
-    return { token, expiresIn: 28800 };
+    const session = (await this.pool.query(`INSERT INTO staff_session(token_hash,user_id,tenant_id,branch_id,expires_at)
+      VALUES($1,$2,$3,$4,now()+interval '8 hours') RETURNING expires_at`,[digest(token),row.user_id,row.tenant_id,row.branch_id])).rows[0];
+    await this.recordSecurityEvent({
+      tenant_id: row.tenant_id,
+      branch_id: row.branch_id,
+      actor_id: row.user_id,
+      actor_role: row.role,
+      event_type: 'LOGIN_SUCCESS',
+      target_email: email,
+      client_ip: clientIp,
+      request_id: requestId,
+    });
+    return { token, expiresIn: 28800, expires_at: session.expires_at };
+  }
+  async refreshSession(scope: Scope, requestId: string = randomUUID(), clientIp?: string) {
+    const rotated = await this.transaction(scope, async db => {
+      const token = randomBytes(32).toString('base64url');
+      const inserted = (await db.query(
+        `INSERT INTO staff_session(token_hash,user_id,tenant_id,branch_id,expires_at)
+         VALUES($1,$2,$3,$4,now()+interval '8 hours') RETURNING expires_at`,
+        [digest(token), scope.user_id, scope.tenant_id, scope.branch_id],
+      )).rows[0];
+      await db.query('DELETE FROM staff_session WHERE token_hash=$1', [scope.token_hash]);
+      return { token, expiresIn: 28800, expires_at: inserted.expires_at };
+    });
+    await this.recordSecurityEvent({
+      tenant_id: scope.tenant_id,
+      branch_id: scope.branch_id,
+      actor_id: scope.user_id,
+      actor_role: scope.role,
+      event_type: 'SESSION_REFRESHED',
+      client_ip: clientIp,
+      request_id: requestId,
+    });
+    return rotated;
+  }
+  async sessionInfo(scope: Scope) {
+    return this.transaction(scope, async db => {
+      const row = (await db.query('SELECT expires_at FROM staff_session WHERE token_hash=$1', [scope.token_hash])).rows[0];
+      if (!row) throw new UnauthorizedException();
+      return {
+        user_id: scope.user_id,
+        tenant_id: scope.tenant_id,
+        branch_id: scope.branch_id,
+        role: scope.role,
+        expires_at: row.expires_at,
+      };
+    });
   }
   async authenticate(header: string | undefined): Promise<Scope> {
     if (!header || !/^Bearer [A-Za-z0-9_-]{43}$/.test(header)) throw new UnauthorizedException();
@@ -159,7 +312,19 @@ export class Store {
     if (!result.rowCount) throw new UnauthorizedException();
     return result.rows[0];
   }
-  async logout(scope: Scope) { await this.pool.query('DELETE FROM staff_session WHERE token_hash=$1',[scope.token_hash]); return { loggedOut: true }; }
+  async logout(scope: Scope, requestId: string = randomUUID(), clientIp?: string) {
+    await this.pool.query('DELETE FROM staff_session WHERE token_hash=$1',[scope.token_hash]);
+    await this.recordSecurityEvent({
+      tenant_id: scope.tenant_id,
+      branch_id: scope.branch_id,
+      actor_id: scope.user_id,
+      actor_role: scope.role,
+      event_type: 'LOGOUT',
+      client_ip: clientIp,
+      request_id: requestId,
+    });
+    return { loggedOut: true };
+  }
   async transaction<T>(scope: Scope, fn: (db: PoolClient) => Promise<T>): Promise<T> {
     const db = await this.pool.connect();
     try {
@@ -307,18 +472,34 @@ export class Store {
   }); }
   async doctors(scope: Scope) { return this.transaction(scope,async db => (await db.query(`SELECT u.id,u.display_name,u.reg_no FROM membership m JOIN staff_user u ON u.id=m.user_id
     WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.role='doctor' AND u.active ORDER BY u.display_name`,[scope.tenant_id,scope.branch_id])).rows); }
-  async appointments(scope: Scope,limit=100,offset=0) { return this.transaction(scope,async db => {
-    const total = Number((await db.query('SELECT count(*)::int AS total FROM appointment')).rows[0].total);
-    const items = (await db.query(`SELECT a.*,p.name AS patient_name,u.display_name AS doctor_name
-      FROM appointment a JOIN patient p ON p.id=a.patient_id JOIN staff_user u ON u.id=a.doctor_id
-      ORDER BY a.starts_at DESC,a.id LIMIT $1 OFFSET $2`,[limit,offset])).rows;
-    return { items,total,limit,offset };
-  }); }
-  async audit(scope: Scope,limit=100,offset=0) { return this.transaction(scope,async db => {
-    const total = Number((await db.query('SELECT count(*)::int AS total FROM audit_event')).rows[0].total);
-    const items = (await db.query('SELECT * FROM audit_event ORDER BY occurred_at DESC,id LIMIT $1 OFFSET $2',[limit,offset])).rows;
-    return { items,total,limit,offset };
-  }); }
+  async appointments(scope: Scope,limit=100,offset=0,filters?: { doctorId?: string; status?: string; date?: string }) {
+    return this.transaction(scope,async db => {
+      const where = `($1::uuid IS NULL OR a.doctor_id=$1) AND ($2::text IS NULL OR a.status=$2)
+        AND ($3::date IS NULL OR (a.starts_at AT TIME ZONE 'Asia/Kolkata')::date=$3)`;
+      const args = [filters?.doctorId ?? null, filters?.status ?? null, filters?.date ?? null];
+      const total = Number((await db.query(`SELECT count(*)::int AS total FROM appointment a WHERE ${where}`, args)).rows[0].total);
+      const items = (await db.query(`SELECT a.*,p.name AS patient_name,p.uhid AS patient_uhid,u.display_name AS doctor_name
+        FROM appointment a JOIN patient p ON p.id=a.patient_id JOIN staff_user u ON u.id=a.doctor_id
+        WHERE ${where} ORDER BY a.starts_at DESC,a.id LIMIT $4 OFFSET $5`, [...args,limit,offset])).rows;
+      return { items,total,limit,offset };
+    });
+  }
+  async audit(scope: Scope,limit=100,offset=0) {
+    this.assertRole(scope,['admin','reception','doctor','billing']);
+    return this.transaction(scope,async db => {
+      const total = Number((await db.query('SELECT count(*)::int AS total FROM audit_event')).rows[0].total);
+      const items = (await db.query('SELECT * FROM audit_event ORDER BY occurred_at DESC,id LIMIT $1 OFFSET $2',[limit,offset])).rows;
+      return { items,total,limit,offset };
+    });
+  }
+  async securityAudit(scope: Scope,limit=100,offset=0) {
+    this.assertRole(scope,['admin']);
+    return this.transaction(scope,async db => {
+      const total = Number((await db.query('SELECT count(*)::int AS total FROM security_audit_event')).rows[0].total);
+      const items = (await db.query('SELECT * FROM security_audit_event ORDER BY occurred_at DESC,id LIMIT $1 OFFSET $2',[limit,offset])).rows;
+      return { items,total,limit,offset };
+    });
+  }
   async receivePharmacyStock(scope: Scope,input: z.infer<typeof labOrderImport.pharmacyStockReceiptInput>,key: string,requestId: string) {
     return this.mutate(scope,'PHARMACY_STOCK_RECEIVED',key,input,requestId,async db => {
       const today=(await db.query("SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date AS d")).rows[0].d as string;
@@ -348,7 +529,18 @@ export class Store {
       const current = (await db.query('SELECT role FROM membership WHERE tenant_id=$1 AND branch_id=$2 AND user_id=$3',[scope.tenant_id,scope.branch_id,scope.user_id])).rows[0];
       const role = current?.role ?? scope.role;
       const allowed = PERMISSIONS[operation];
-      if (!allowed || !allowed.includes(role)) throw new ForbiddenException(`${operation} is not permitted for role ${role}`);
+      if (!allowed || !allowed.includes(role)) {
+        await this.recordSecurityEvent({
+          tenant_id: scope.tenant_id,
+          branch_id: scope.branch_id,
+          actor_id: scope.user_id,
+          actor_role: role,
+          event_type: 'RBAC_DENIED',
+          details: { operation },
+          request_id: requestId,
+        });
+        throw new ForbiddenException(`${operation} is not permitted for role ${role}`);
+      }
       const values = [scope.tenant_id,scope.branch_id,scope.user_id,operation,key];
       await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[values.join(':')]);
       const hash = digest(JSON.stringify(payload));
@@ -394,6 +586,30 @@ export class Store {
       return { ...hydrated, duplicate_hint: duplicate };
     });
   }
+  async updatePatient(scope: Scope,id: string,input: z.infer<typeof patientUpdateInput>,key: string,requestId: string) {
+    return this.mutate(scope,'PATIENT_UPDATED',key,{id,...input},requestId,async db => {
+      const existing = (await db.query('SELECT * FROM patient WHERE id=$1 FOR UPDATE',[id])).rows[0];
+      if (!existing) throw new NotFoundException();
+      const hydrated = await this.decryptPatientPii(db,scope.tenant_id,existing);
+      const name = input.name ?? hydrated.name;
+      const gender = input.gender ?? hydrated.gender;
+      const dob = input.dob !== undefined ? input.dob : hydrated.dob;
+      const dobPrecision = dob === null ? null : (input.dob_precision !== undefined ? input.dob_precision : (hydrated.dob_precision ?? 'EXACT'));
+      const phone = input.phone !== undefined ? input.phone : hydrated.phone;
+      const abha = input.abha !== undefined ? input.abha : hydrated.abha;
+      const { dek, keyVersion } = await this.tenantDekInfo(db,scope.tenant_id);
+      const phoneCipher = phone ? encryptPhi(dek,scope.tenant_id,phone,phiAad(scope.tenant_id,'patient',id,'phone',keyVersion),keyVersion) : null;
+      const phoneHmac = phone ? hmacBlindIndex(dek,scope.tenant_id,'phone',phone) : null;
+      const abhaCipher = abha ? encryptPhi(dek,scope.tenant_id,abha,phiAad(scope.tenant_id,'patient',id,'abha',keyVersion),keyVersion) : null;
+      const abhaHmac = abha ? hmacBlindIndex(dek,scope.tenant_id,'abha',abha) : null;
+      const updated = (await db.query(
+        `UPDATE patient SET name=$2,dob=$3,dob_precision=$4,gender=$5,phone_cipher=$6,phone_hmac=$7,abha_cipher=$8,abha_hmac=$9,pii_key_version=$10
+         WHERE tenant_id=$1 AND id=$11 RETURNING *`,
+        [scope.tenant_id,name,dob,dobPrecision,gender,phoneCipher,phoneHmac,abhaCipher,abhaHmac,keyVersion,id],
+      )).rows[0];
+      return this.decryptPatientPii(db,scope.tenant_id,updated);
+    });
+  }
   async book(scope: Scope,input: z.infer<typeof appointmentInput>,key: string,requestId: string) {
     return this.mutate(scope,'APPOINTMENT_BOOKED',key,input,requestId,async db => {
       if (!(await db.query('SELECT 1 FROM patient WHERE id=$1',[input.patientId])).rowCount) throw new NotFoundException();
@@ -403,28 +619,324 @@ export class Store {
         [randomUUID(),scope.tenant_id,scope.branch_id,input.patientId,input.doctorId,input.startsAt,input.endsAt])).rows[0];
     });
   }
+  async rescheduleAppointment(scope: Scope,id: string,input: z.infer<typeof rescheduleAppointmentInput>,key: string,requestId: string) {
+    return this.mutate(scope,'APPOINTMENT_RESCHEDULED',key,{id,...input},requestId,async db => {
+      const appt = (await db.query('SELECT * FROM appointment WHERE id=$1 FOR UPDATE',[id])).rows[0];
+      if (!appt) throw new NotFoundException('Appointment not found');
+      if (appt.status !== 'BOOKED') throw new ConflictException('Only booked appointments can be rescheduled');
+      const doctorId = input.doctorId ?? appt.doctor_id;
+      const member = await db.query(`SELECT 1 FROM membership m JOIN staff_user u ON u.id=m.user_id
+        WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role='doctor' AND u.active`,
+        [scope.tenant_id,scope.branch_id,doctorId]);
+      if (!member.rowCount) throw new NotFoundException('Doctor not available at this branch');
+      return (await db.query(
+        `UPDATE appointment SET doctor_id=$2,starts_at=$3,ends_at=$4 WHERE id=$1 RETURNING *`,
+        [id,doctorId,input.startsAt,input.endsAt],
+      )).rows[0];
+    });
+  }
+  async cancelAppointment(scope: Scope,id: string,key: string,requestId: string) {
+    return this.mutate(scope,'APPOINTMENT_CANCELLED',key,{id},requestId,async db => {
+      const appt = (await db.query('SELECT * FROM appointment WHERE id=$1 FOR UPDATE',[id])).rows[0];
+      if (!appt) throw new NotFoundException('Appointment not found');
+      if (appt.status !== 'BOOKED') throw new ConflictException('Appointment is already cancelled');
+      const checkedIn = await db.query(`SELECT 1 FROM visit WHERE appointment_id=$1 AND state <> 'NO_SHOW' LIMIT 1`,[id]);
+      if (checkedIn.rowCount) throw new ConflictException('Checked-in appointment cannot be cancelled');
+      return (await db.query(`UPDATE appointment SET status='CANCELLED' WHERE id=$1 RETURNING *`,[id])).rows[0];
+    });
+  }
   async visits(scope: Scope,limit=100,offset=0,q?:string,state?:string,doctorId?:string) { return this.transaction(scope,async db => {
     const filter=q ? likeContains(q) : '';
     const where="service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date AND ($1::text='' OR p.name ILIKE $1 ESCAPE '\\' OR p.uhid ILIKE $1 ESCAPE '\\') AND ($2::text IS NULL OR state=$2) AND ($3::uuid IS NULL OR doctor_id=$3)";
     const args=[filter,state ?? null,doctorId ?? null];
     const total=Number((await db.query(`SELECT count(*)::int AS total FROM visit v JOIN patient p ON p.id=v.patient_id WHERE ${where}`,args)).rows[0].total);
-    const items=(await db.query(`SELECT v.id,v.patient_id,v.token_no,v.state,v.version,v.service_date,v.doctor_id,
+    const items=(await db.query(`SELECT v.id,v.patient_id,v.appointment_id,v.token_no,v.state,v.version,v.service_date,v.doctor_id,
       p.name AS patient_name,p.uhid,d.display_name AS doctor_name FROM visit v JOIN patient p ON p.id=v.patient_id
       LEFT JOIN staff_user d ON d.id=v.doctor_id WHERE ${where}
       ORDER BY v.token_no,v.id LIMIT $4 OFFSET $5`,[...args,limit,offset])).rows;
     return {items,total,limit,offset};
   }); }
   async analyticsOverview(scope: Scope) { return this.transaction(scope,async db => {
-    const [patients,visits,appointments,labs,invoices]=await Promise.all([
+    const [patients,visits,appointments,labs,invoices,byType,byMethod,visitQueue,admissions,beds,labBacklog,criticalAlerts,staff]=await Promise.all([
       db.query('SELECT count(*)::int AS total FROM patient'),
       db.query("SELECT count(*)::int AS total FROM visit WHERE service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date"),
       db.query("SELECT count(*)::int AS total FROM appointment WHERE starts_at >= date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND starts_at < (date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day') AT TIME ZONE 'Asia/Kolkata' AND status='BOOKED'"),
       db.query("SELECT count(*)::int AS total FROM lab_order WHERE created_at >= date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata' AND created_at < (date_trunc('day',now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day') AT TIME ZONE 'Asia/Kolkata'"),
       db.query("SELECT count(*) FILTER (WHERE status<>'VOIDED')::int AS total,COALESCE(sum(total_paise) FILTER (WHERE status IN ('FINALIZED','PARTIALLY_PAID','PAID')),0)::bigint AS billed_paise,COALESCE(sum(paid_paise) FILTER (WHERE status IN ('PARTIALLY_PAID','PAID')),0)::bigint AS collected_paise FROM invoice"),
+      db.query(`SELECT invoice_type,count(*) FILTER (WHERE status<>'VOIDED')::int AS count,
+        COALESCE(sum(total_paise) FILTER (WHERE status IN ('FINALIZED','PARTIALLY_PAID','PAID')),0)::bigint AS billed_paise,
+        COALESCE(sum(paid_paise) FILTER (WHERE status IN ('PARTIALLY_PAID','PAID')),0)::bigint AS collected_paise
+        FROM invoice GROUP BY invoice_type ORDER BY invoice_type`),
+      db.query(`SELECT method,COALESCE(sum(amount_paise),0)::bigint AS total_paise FROM payment WHERE status='CAPTURED' GROUP BY method ORDER BY method`),
+      db.query("SELECT count(*) FILTER (WHERE state IN ('CHECKED_IN','WAITING_DOCTOR'))::int AS waiting, count(*) FILTER (WHERE state='IN_CONSULT')::int AS in_consult FROM visit WHERE service_date=(now() AT TIME ZONE 'Asia/Kolkata')::date"),
+      db.query("SELECT count(*)::int AS total FROM admission WHERE status IN ('ADMITTED','CLINICALLY_DISCHARGED','TPA_PENDING')"),
+      db.query("SELECT count(*) FILTER (WHERE status='AVAILABLE')::int AS available, count(*) FILTER (WHERE status IN ('CLEANING','MAINTENANCE'))::int AS unavailable FROM bed"),
+      db.query("SELECT count(*)::int AS total FROM lab_order WHERE status NOT IN ('VERIFIED','CANCELLED') AND tat_due_at < now()"),
+      db.query("SELECT count(*)::int AS total FROM lab_critical_alert WHERE closed_at IS NULL"),
+      db.query("SELECT count(*) FILTER (WHERE u.active)::int AS active, count(*) FILTER (WHERE NOT u.active)::int AS inactive FROM membership m JOIN staff_user u ON u.id=m.user_id"),
     ]);
-    return {patients:patients.rows[0].total,visits_today:visits.rows[0].total,appointments_today:appointments.rows[0].total,lab_orders_today:labs.rows[0].total,
-      invoices:invoices.rows[0].total,billed_paise:Number(invoices.rows[0].billed_paise),collected_paise:Number(invoices.rows[0].collected_paise)};
+    const billed = Number(invoices.rows[0].billed_paise);
+    const collected = Number(invoices.rows[0].collected_paise);
+    return {
+      patients: patients.rows[0].total,
+      visits_today: visits.rows[0].total,
+      appointments_today: appointments.rows[0].total,
+      lab_orders_today: labs.rows[0].total,
+      invoices: invoices.rows[0].total,
+      billed_paise: billed,
+      collected_paise: collected,
+      outstanding_paise: Math.max(0, billed - collected),
+      patients_waiting: Number(visitQueue.rows[0].waiting),
+      patients_in_consult: Number(visitQueue.rows[0].in_consult),
+      active_admissions: Number(admissions.rows[0].total),
+      beds_available: Number(beds.rows[0].available),
+      beds_unavailable: Number(beds.rows[0].unavailable),
+      overdue_lab_orders: Number(labBacklog.rows[0].total),
+      open_critical_lab_alerts: Number(criticalAlerts.rows[0].total),
+      active_staff: Number(staff.rows[0].active),
+      inactive_staff: Number(staff.rows[0].inactive),
+      revenue_by_type: byType.rows.map(r => ({
+        invoice_type: r.invoice_type as string,
+        count: Number(r.count),
+        billed_paise: Number(r.billed_paise),
+        collected_paise: Number(r.collected_paise),
+      })),
+      payments_by_method: byMethod.rows.map(r => ({
+        method: r.method as string,
+        total_paise: Number(r.total_paise),
+      })),
+    };
   }); }
+  async adminStaff(scope: Scope) {
+    this.assertRole(scope,['admin']);
+    return this.transaction(scope,async db => (await db.query(
+      `SELECT u.id,u.email,u.display_name,u.reg_no,u.active,m.role
+       FROM membership m JOIN staff_user u ON u.id=m.user_id
+       WHERE m.tenant_id=$1 AND m.branch_id=$2
+       ORDER BY m.role,u.display_name`,
+      [scope.tenant_id,scope.branch_id],
+    )).rows);
+  }
+  async onboardStaff(
+    scope: Scope,
+    input: { email: string; display_name: string; password: string; role: 'reception' | 'doctor' | 'billing' | 'lab_tech' | 'pharmacist' | 'nurse'; reg_no?: string },
+    key: string,
+    requestId: string,
+  ) {
+    this.assertRole(scope,['admin']);
+    return this.mutate(scope,'STAFF_ONBOARDED',key,{ email: input.email.toLowerCase(), display_name: input.display_name, role: input.role, reg_no: input.reg_no ?? null },requestId,async db => {
+      const email = input.email.trim().toLowerCase();
+      const existing = await db.query('SELECT id FROM staff_user WHERE email=$1',[email]);
+      if (existing.rowCount) throw new ConflictException('A staff account with this email already exists');
+      const userId = randomUUID();
+      const salt = randomBytes(16).toString('hex');
+      const derived = (await derive(input.password, salt, 64)) as Buffer;
+      const hash = `${salt}:${derived.toString('hex')}`;
+      const user = (await db.query(
+        `INSERT INTO staff_user(id,email,display_name,password_hash,active,reg_no)
+         VALUES($1,$2,$3,$4,true,$5) RETURNING id,email,display_name,reg_no,active`,
+        [userId,email,input.display_name.trim(),hash,input.role === 'doctor' ? input.reg_no?.trim() || null : null],
+      )).rows[0];
+      await db.query(
+        `INSERT INTO membership(tenant_id,branch_id,user_id,role) VALUES($1,$2,$3,$4)`,
+        [scope.tenant_id,scope.branch_id,userId,input.role],
+      );
+      return { ...user, role: input.role };
+    });
+  }
+  async updateStaff(scope: Scope,staffId: string,input: { active: boolean },key: string,requestId: string) {
+    this.assertRole(scope,['admin']);
+    return this.mutate(scope,'STAFF_UPDATED',key,{ staffId,...input },requestId,async db => {
+      const member = (await db.query(
+        `SELECT u.id,u.email,u.display_name,u.reg_no,u.active,m.role
+         FROM membership m JOIN staff_user u ON u.id=m.user_id
+         WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role <> 'admin'`,
+        [scope.tenant_id,scope.branch_id,staffId],
+      )).rows[0];
+      if (!member) throw new NotFoundException('Staff member not found at this branch');
+      const updated = (await db.query(
+        `UPDATE staff_user SET active=$2 WHERE id=$1 RETURNING id,email,display_name,reg_no,active`,
+        [staffId,input.active],
+      )).rows[0];
+      return { ...updated, role: member.role };
+    });
+  }
+  async onboardDoctor(
+    scope: Scope,
+    input: { email: string; display_name: string; password: string; reg_no: string },
+    key: string,
+    requestId: string,
+  ) {
+    return this.mutate(scope,'DOCTOR_ONBOARDED',key,{ email: input.email.toLowerCase(), display_name: input.display_name, reg_no: input.reg_no },requestId,async db => {
+      const email = input.email.trim().toLowerCase();
+      const existing = await db.query('SELECT id FROM staff_user WHERE email=$1',[email]);
+      if (existing.rowCount) throw new ConflictException('A staff account with this email already exists');
+      const userId = randomUUID();
+      const salt = randomBytes(16).toString('hex');
+      const derived = (await derive(input.password, salt, 64)) as Buffer;
+      const hash = `${salt}:${derived.toString('hex')}`;
+      const user = (await db.query(
+        `INSERT INTO staff_user(id,email,display_name,password_hash,active,reg_no)
+         VALUES($1,$2,$3,$4,true,$5) RETURNING id,email,display_name,reg_no,active`,
+        [userId,email,input.display_name.trim(),hash,input.reg_no.trim()],
+      )).rows[0];
+      await db.query(
+        `INSERT INTO membership(tenant_id,branch_id,user_id,role) VALUES($1,$2,$3,'doctor')`,
+        [scope.tenant_id,scope.branch_id,userId],
+      );
+      return { ...user, role: 'doctor' };
+    });
+  }
+  async updateDoctor(
+    scope: Scope,
+    doctorId: string,
+    input: { display_name?: string; reg_no?: string; active?: boolean },
+    key: string,
+    requestId: string,
+  ) {
+    return this.mutate(scope,'DOCTOR_UPDATED',key,{ doctorId, ...input },requestId,async db => {
+      const member = (await db.query(
+        `SELECT u.id,u.email,u.display_name,u.reg_no,u.active,m.role
+         FROM membership m JOIN staff_user u ON u.id=m.user_id
+         WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role='doctor'`,
+        [scope.tenant_id,scope.branch_id,doctorId],
+      )).rows[0];
+      if (!member) throw new NotFoundException('Doctor not found at this branch');
+      const updated = (await db.query(
+        `UPDATE staff_user SET display_name=$2,reg_no=$3,active=$4 WHERE id=$1
+         RETURNING id,email,display_name,reg_no,active`,
+        [
+          doctorId,
+          input.display_name !== undefined ? input.display_name.trim() : member.display_name,
+          input.reg_no !== undefined ? input.reg_no.trim() : member.reg_no,
+          input.active !== undefined ? input.active : member.active,
+        ],
+      )).rows[0];
+      return { ...updated, role: 'doctor' };
+    });
+  }
+  async clinicConfig(scope: Scope) {
+    return this.transaction(scope,async db => {
+      const row = (await db.query(
+        `SELECT legal_name,gstin,address,phone,upi_vpa,invoice_footer,default_slot_minutes,updated_at
+         FROM clinic_config WHERE tenant_id=$1 AND branch_id=$2`,
+        [scope.tenant_id,scope.branch_id],
+      )).rows[0];
+      if (row) return row;
+      const meta = (await db.query('SELECT t.name AS clinic,b.name AS branch FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id])).rows[0];
+      return {
+        legal_name: meta.clinic,
+        gstin: null,
+        address: meta.branch,
+        phone: null,
+        upi_vpa: process.env.UPI_VPA ?? 'sandbox@upi',
+        invoice_footer: null,
+        default_slot_minutes: 15,
+        updated_at: null,
+      };
+    });
+  }
+  async updateClinicConfig(
+    scope: Scope,
+    input: { legal_name: string; gstin?: string | null; address?: string | null; phone?: string | null; upi_vpa: string; invoice_footer?: string | null; default_slot_minutes: number },
+    key: string,
+    requestId: string,
+  ) {
+    return this.mutate(scope,'CLINIC_CONFIG_UPDATED',key,input,requestId,async db => {
+      const row = (await db.query(
+        `INSERT INTO clinic_config(tenant_id,branch_id,legal_name,gstin,address,phone,upi_vpa,invoice_footer,default_slot_minutes,updated_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now())
+         ON CONFLICT(tenant_id,branch_id) DO UPDATE SET
+           legal_name=EXCLUDED.legal_name,gstin=EXCLUDED.gstin,address=EXCLUDED.address,phone=EXCLUDED.phone,
+           upi_vpa=EXCLUDED.upi_vpa,invoice_footer=EXCLUDED.invoice_footer,default_slot_minutes=EXCLUDED.default_slot_minutes,updated_at=now()
+         RETURNING legal_name,gstin,address,phone,upi_vpa,invoice_footer,default_slot_minutes,updated_at`,
+        [
+          scope.tenant_id,
+          scope.branch_id,
+          input.legal_name.trim(),
+          input.gstin?.trim() || null,
+          input.address?.trim() || null,
+          input.phone?.trim() || null,
+          input.upi_vpa.trim(),
+          input.invoice_footer?.trim() || null,
+          input.default_slot_minutes,
+        ],
+      )).rows[0];
+      return { id: scope.branch_id, ...row };
+    });
+  }
+  async invoiceDetail(scope: Scope,invoiceId: string) {
+    return this.transaction(scope,async db => {
+      const invoice = (await db.query(
+        `SELECT i.*,p.name AS patient_name,p.uhid,v.token_no
+         FROM invoice i JOIN patient p ON p.id=i.patient_id LEFT JOIN visit v ON v.id=i.visit_id
+         WHERE i.id=$1`,
+        [invoiceId],
+      )).rows[0];
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      const lines = (await db.query(
+        `SELECT id,service_code,description,sac_hsn,quantity,unit_price_paise,tax_rate_bps,line_subtotal_paise,line_tax_paise,line_total_paise
+         FROM invoice_line WHERE invoice_id=$1 ORDER BY id`,
+        [invoiceId],
+      )).rows;
+      const payments = (await db.query(
+        `SELECT id,method,status,amount_paise,provider,provider_order_id,captured_at,created_at
+         FROM payment WHERE invoice_id=$1 ORDER BY created_at`,
+        [invoiceId],
+      )).rows;
+      return { ...invoice, lines, payments };
+    });
+  }
+  async downloadInvoicePdf(scope: Scope,invoiceId: string) {
+    return this.transaction(scope,async db => {
+      const invoice = (await db.query(
+        `SELECT i.*,p.name AS patient_name,p.uhid
+         FROM invoice i JOIN patient p ON p.id=i.patient_id WHERE i.id=$1`,
+        [invoiceId],
+      )).rows[0];
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      const lines = (await db.query(
+        `SELECT service_code,description,sac_hsn,quantity,unit_price_paise,tax_rate_bps,line_subtotal_paise,line_tax_paise,line_total_paise
+         FROM invoice_line WHERE invoice_id=$1 ORDER BY id`,
+        [invoiceId],
+      )).rows;
+      const branchMeta = (await db.query('SELECT t.name AS clinic,b.name AS branch FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id])).rows[0];
+      const cfg = (await db.query('SELECT legal_name,gstin,address,phone,invoice_footer FROM clinic_config WHERE tenant_id=$1 AND branch_id=$2',[scope.tenant_id,scope.branch_id])).rows[0];
+      return renderInvoicePdf({
+        clinic: {
+          legal_name: cfg?.legal_name ?? branchMeta.clinic,
+          branch: branchMeta.branch,
+          gstin: cfg?.gstin ?? null,
+          address: cfg?.address ?? null,
+          phone: cfg?.phone ?? null,
+          footer: cfg?.invoice_footer ?? null,
+        },
+        patient: { name: invoice.patient_name, uhid: invoice.uhid },
+        invoice: {
+          id: invoice.id,
+          invoice_no: invoice.invoice_no,
+          invoice_type: invoice.invoice_type ?? 'OPD',
+          status: invoice.status,
+          subtotal_paise: Number(invoice.subtotal_paise),
+          tax_paise: Number(invoice.tax_paise),
+          total_paise: Number(invoice.total_paise),
+          paid_paise: Number(invoice.paid_paise),
+          finalized_at: invoice.finalized_at ? new Date(invoice.finalized_at).toISOString() : null,
+        },
+        lines: lines.map(l => ({
+          service_code: l.service_code,
+          description: l.description,
+          sac_hsn: l.sac_hsn,
+          quantity: Number(l.quantity),
+          unit_price_paise: Number(l.unit_price_paise),
+          tax_rate_bps: Number(l.tax_rate_bps),
+          line_subtotal_paise: Number(l.line_subtotal_paise),
+          line_tax_paise: Number(l.line_tax_paise),
+          line_total_paise: Number(l.line_total_paise),
+        })),
+      });
+    });
+  }
   async visitDetail(scope: Scope,visitId: string) { return this.transaction(scope,async db => {
     const visit = (await db.query(`SELECT v.*,p.name AS patient_name,p.uhid,d.display_name AS doctor_name FROM visit v
       JOIN patient p ON p.id=v.patient_id LEFT JOIN staff_user d ON d.id=v.doctor_id WHERE v.id=$1`,[visitId])).rows[0];
@@ -439,26 +951,185 @@ export class Store {
     }
     return { ...visit, document: doc ?? null, draft };
   }); }
+  async patientTimeline(scope: Scope,patientId: string) {
+    this.assertRole(scope,['doctor','admin','nurse']);
+    return this.transaction(scope,async db => {
+      const patientRow = (await db.query('SELECT id,uhid,name,dob,gender,abha_verified FROM patient WHERE id=$1',[patientId])).rows[0];
+      if (!patientRow) throw new NotFoundException('Patient not found');
+      const visits = (await db.query(
+        `SELECT v.id,v.service_date,v.token_no,v.state,v.created_at,u.display_name AS doctor_name,
+                d.id AS document_id,d.status AS document_status,d.signed_version_id,
+                ver.id AS version_id,ver.content AS version_content,ver.signed_at
+         FROM visit v
+         LEFT JOIN staff_user u ON u.id=v.doctor_id
+         LEFT JOIN clinical_document d ON d.visit_id=v.id
+         LEFT JOIN clinical_document_version ver ON ver.id=d.signed_version_id
+         WHERE v.patient_id=$1
+         ORDER BY v.service_date DESC,v.created_at DESC LIMIT 30`,
+        [patientId],
+      )).rows;
+      const hydratedVisits = [];
+      for (const v of visits) {
+        let clinical: Record<string,unknown> | null = null;
+        if (v.version_id && v.version_content) {
+          clinical = await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_version',v.version_id,'content',v.version_content);
+        }
+        hydratedVisits.push({
+          id: v.id,
+          service_date: v.service_date,
+          token_no: v.token_no,
+          state: v.state,
+          doctor_name: v.doctor_name,
+          signed_at: v.signed_at,
+          clinical,
+        });
+      }
+      const labOrders = (await db.query(
+        `SELECT o.id,o.visit_id,o.status,o.created_at,t.code AS test_code,t.name AS test_name,t.unit,t.ref_range_text,
+                r.result_value,r.result_text,r.is_critical,r.verified_at
+         FROM lab_order o
+         JOIN lab_test_catalog t ON t.tenant_id=o.tenant_id AND t.code=o.test_code
+         LEFT JOIN lab_result r ON r.order_id=o.id
+         WHERE o.patient_id=$1
+         ORDER BY o.created_at DESC LIMIT 30`,
+        [patientId],
+      )).rows;
+      const admissions = (await db.query(
+        `SELECT a.id,a.status,a.admission_reason,a.admitted_at,a.discharged_at,w.name AS ward_name,b.bed_code
+         FROM admission a
+         JOIN bed b ON b.id=a.current_bed_id
+         JOIN ward w ON w.id=b.ward_id
+         WHERE a.patient_id=$1
+         ORDER BY a.admitted_at DESC LIMIT 10`,
+        [patientId],
+      )).rows;
+      return { patient: patientRow, visits: hydratedVisits, lab_orders: labOrders, admissions };
+    });
+  }
+  async visitFhirBundle(scope: Scope,visitId: string): Promise<FhirBundle> {
+    this.assertRole(scope,['doctor','admin','nurse']);
+    return this.transaction(scope,async db => {
+      const visit = (await db.query(
+        `SELECT v.*,p.id AS p_id,p.name AS p_name,p.dob AS p_dob,p.gender AS p_gender,
+                d.display_name AS doctor_name,d.reg_no AS doctor_reg_no
+         FROM visit v
+         JOIN patient p ON p.id=v.patient_id
+         LEFT JOIN staff_user d ON d.id=v.doctor_id
+         WHERE v.id=$1`,
+        [visitId],
+      )).rows[0];
+      if (!visit) throw new NotFoundException('Visit not found');
+      const doc = (await db.query('SELECT id,status,current_version,signed_version_id FROM clinical_document WHERE visit_id=$1',[visitId])).rows[0];
+      let content: Record<string,unknown> = {};
+      if (doc && doc.current_version > 0) {
+        const ver = (await db.query('SELECT id,content,signed FROM clinical_document_version WHERE document_id=$1 AND version=$2',[doc.id,doc.current_version])).rows[0];
+        if (ver && (ver.signed || (scope.role === 'doctor' && visit.doctor_id === scope.user_id))) {
+          content = await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_version',ver.id,'content',ver.content);
+        }
+      }
+      const fhirPatient = toFhirPatient({ id: visit.p_id, name: visit.p_name, dob: visit.p_dob, gender: visit.p_gender });
+      const entries: NonNullable<FhirBundle['entry']> = [
+        { fullUrl: `Patient/${visit.p_id}`, resource: fhirPatient },
+        {
+          fullUrl: `Encounter/${visit.id}`,
+          resource: {
+            resourceType: 'Encounter',
+            id: visit.id,
+            status: visit.state === 'COMPLETED' ? 'finished' : visit.state === 'IN_CONSULT' ? 'in-progress' : 'arrived',
+            class: { system: 'http://terminology.hl7.org/CodeSystem/v3-ActCode', code: 'AMB', display: 'ambulatory' },
+            subject: { reference: `Patient/${visit.p_id}`, display: visit.p_name },
+            ...(visit.doctor_id ? { participant: [{ individual: { reference: `Practitioner/${visit.doctor_id}`, display: visit.doctor_name ?? undefined } }] } : {}),
+          },
+        },
+      ];
+      if (visit.doctor_id) {
+        entries.push({
+          fullUrl: `Practitioner/${visit.doctor_id}`,
+          resource: {
+            resourceType: 'Practitioner',
+            id: visit.doctor_id,
+            name: [{ text: visit.doctor_name ?? 'Doctor' }],
+            ...(visit.doctor_reg_no ? { identifier: [{ system: 'https://www.nmc.org.in', value: visit.doctor_reg_no }] } : {}),
+          },
+        });
+      }
+      const observations = Array.isArray(content.observations) ? content.observations as Record<string,unknown>[] : [];
+      observations.forEach((obs, idx) => {
+        const val = typeof obs.value === 'string' ? obs.value : '';
+        const unit = typeof obs.unit === 'string' ? obs.unit : '';
+        const code = typeof obs.code === 'string' ? obs.code : 'vital-sign';
+        entries.push({
+          fullUrl: `urn:uuid:obs-${visit.id}-${idx + 1}`,
+          resource: {
+            resourceType: 'Observation',
+            status: 'final',
+            code: { text: code },
+            subject: { reference: `Patient/${visit.p_id}` },
+            encounter: { reference: `Encounter/${visit.id}` },
+            valueString: unit ? `${val} ${unit}` : val,
+          },
+        });
+      });
+      const diagnoses = Array.isArray(content.diagnoses) ? content.diagnoses as Record<string,unknown>[] : [];
+      diagnoses.forEach((diag, idx) => {
+        const code = typeof diag.code === 'string' ? diag.code : '';
+        const display = typeof diag.display === 'string' ? diag.display : code;
+        const certainty = diag.certainty === 'CONFIRMED' ? 'confirmed' : 'provisional';
+        entries.push({
+          fullUrl: `urn:uuid:cond-${visit.id}-${idx + 1}`,
+          resource: {
+            resourceType: 'Condition',
+            clinicalStatus: { coding: [{ system: 'http://terminology.hl7.org/CodeSystem/condition-clinical', code: 'active' }] },
+            verificationStatus: { coding: [{ system: 'http://terminology.hl7.org/CodeSystem/condition-ver-status', code: certainty }] },
+            code: { coding: [{ system: 'http://hl7.org/fhir/sid/icd-10', code, display }], text: display },
+            subject: { reference: `Patient/${visit.p_id}` },
+            encounter: { reference: `Encounter/${visit.id}` },
+          },
+        });
+      });
+      const medications = Array.isArray(content.medications) ? content.medications as Record<string,unknown>[] : [];
+      medications.forEach((med, idx) => {
+        const display = typeof med.display_name === 'string' ? med.display_name : 'Medication';
+        const dosageText = [med.dose, med.frequency, med.duration, med.instructions].filter(v => typeof v === 'string' && v).join(', ');
+        entries.push({
+          fullUrl: `urn:uuid:medreq-${visit.id}-${idx + 1}`,
+          resource: {
+            resourceType: 'MedicationRequest',
+            status: doc?.status === 'SIGNED' ? 'active' : 'draft',
+            intent: 'order',
+            medicationCodeableConcept: { text: display },
+            subject: { reference: `Patient/${visit.p_id}` },
+            encounter: { reference: `Encounter/${visit.id}` },
+            ...(dosageText ? { dosageInstruction: [{ text: dosageText }] } : {}),
+          },
+        });
+      });
+      return { resourceType: 'Bundle', type: 'collection', timestamp: new Date().toISOString(), entry: entries };
+    });
+  }
   async checkIn(scope: Scope,input: z.infer<typeof checkInInput>,key: string,requestId: string) {
     return this.mutate(scope,'VISIT_CHECKED_IN',key,input,requestId,async db => {
       if (!(await db.query('SELECT 1 FROM patient WHERE id=$1',[input.patient_id])).rowCount) throw new NotFoundException();
-      if (input.assigned_doctor_id) {
-        const member = await db.query(`SELECT 1 FROM membership m JOIN staff_user u ON u.id=m.user_id
-          WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role='doctor' AND u.active`,[scope.tenant_id,scope.branch_id,input.assigned_doctor_id]);
-        if (!member.rowCount) throw new NotFoundException('Doctor not available at this branch');
-      }
+      let assignedDoctorId = input.assigned_doctor_id ?? null;
       if (input.appointment_id) {
-        const appointment = await db.query('SELECT 1 FROM appointment WHERE id=$1 AND patient_id=$2',[input.appointment_id,input.patient_id]);
-        if (!appointment.rowCount) throw new NotFoundException('Appointment not found for this patient');
+        const appointment = (await db.query('SELECT doctor_id,status FROM appointment WHERE id=$1 AND patient_id=$2',[input.appointment_id,input.patient_id])).rows[0] as { doctor_id: string; status: string } | undefined;
+        if (!appointment) throw new NotFoundException('Appointment not found for this patient');
+        if (appointment.status !== 'BOOKED') throw new ConflictException('Cancelled appointment cannot be checked in');
+        assignedDoctorId = assignedDoctorId ?? appointment.doctor_id;
+      }
+      if (assignedDoctorId) {
+        const member = await db.query(`SELECT 1 FROM membership m JOIN staff_user u ON u.id=m.user_id
+          WHERE m.tenant_id=$1 AND m.branch_id=$2 AND m.user_id=$3 AND m.role='doctor' AND u.active`,[scope.tenant_id,scope.branch_id,assignedDoctorId]);
+        if (!member.rowCount) throw new NotFoundException('Doctor not available at this branch');
       }
       const serviceDate = (await db.query(`SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date AS d`)).rows[0].d;
       await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`token:${scope.tenant_id}:${scope.branch_id}:${serviceDate}`]);
       const tokenNo = (await db.query('SELECT COALESCE(MAX(token_no),0)+1 AS n FROM visit WHERE tenant_id=$1 AND branch_id=$2 AND service_date=$3',
         [scope.tenant_id,scope.branch_id,serviceDate])).rows[0].n;
-      const state = input.assigned_doctor_id ? 'WAITING_DOCTOR' : 'CHECKED_IN';
+      const state = assignedDoctorId ? 'WAITING_DOCTOR' : 'CHECKED_IN';
       return (await db.query(`INSERT INTO visit(id,tenant_id,branch_id,patient_id,doctor_id,appointment_id,service_date,token_no,state)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-        [randomUUID(),scope.tenant_id,scope.branch_id,input.patient_id,input.assigned_doctor_id ?? null,input.appointment_id ?? null,serviceDate,tokenNo,state])).rows[0];
+        [randomUUID(),scope.tenant_id,scope.branch_id,input.patient_id,assignedDoctorId,input.appointment_id ?? null,serviceDate,tokenNo,state])).rows[0];
     });
   }
   async transition(scope: Scope,visitId: string,input: z.infer<typeof transitionInput>,key: string,requestId: string) {
@@ -738,8 +1409,10 @@ export class Store {
       if (active.rowCount) throw new ConflictException('Invoice already has an active UPI order');
       const paymentId = randomUUID();
       const orderId = `order_${paymentId}`;
-      const vpa = process.env.UPI_VPA ?? 'sandbox@upi';
-      const upi = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=${encodeURIComponent('Clinic (sandbox)')}&am=${(balance / 100).toFixed(2)}&cu=INR&tr=${encodeURIComponent(orderId)}`;
+      const cfg = (await db.query('SELECT upi_vpa,legal_name FROM clinic_config WHERE tenant_id=$1 AND branch_id=$2',[scope.tenant_id,scope.branch_id])).rows[0] as { upi_vpa: string; legal_name: string } | undefined;
+      const vpa = cfg?.upi_vpa ?? process.env.UPI_VPA ?? 'sandbox@upi';
+      const payeeName = cfg?.legal_name ?? 'Clinic (sandbox)';
+      const upi = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=${encodeURIComponent(payeeName)}&am=${(balance / 100).toFixed(2)}&cu=INR&tr=${encodeURIComponent(orderId)}`;
       const payment = (await db.query(`INSERT INTO payment(id,tenant_id,branch_id,invoice_id,method,status,amount_paise,provider,provider_order_id,upi_uri)
         VALUES($1,$2,$3,$4,'UPI','PENDING',$5,'sandbox',$6,$7) RETURNING *`,[paymentId,scope.tenant_id,scope.branch_id,invoice.id,balance,orderId,upi])).rows[0];
       return { ...payment, sandbox: true, amount_paise: balance };
@@ -806,8 +1479,8 @@ export class Store {
   async labOrders(scope: Scope,patientId?: string,limit=100,offset=0) {
     return this.transaction(scope,async db => {
       const total=Number((await db.query('SELECT count(*)::int AS total FROM lab_order WHERE ($1::uuid IS NULL OR patient_id=$1)',[patientId ?? null])).rows[0].total);
-      const rows = (await db.query(`SELECT o.*,c.name AS test_name,c.unit,c.tat_target_minutes,c.critical_low,c.critical_high,p.name AS patient_name,
-          r.id AS result_id,r.status AS result_status,r.result_value,r.result_text,r.is_critical
+      const rows = (await db.query(`SELECT o.*,c.name AS test_name,c.unit,c.tat_target_minutes,c.critical_low,c.critical_high,c.ref_range_text,c.loinc_code,p.name AS patient_name,
+          r.id AS result_id,r.status AS result_status,r.result_value,r.result_text,r.is_critical,r.verified_at
         FROM lab_order o JOIN lab_test_catalog c ON c.tenant_id=o.tenant_id AND c.code=o.test_code
         JOIN patient p ON p.tenant_id=o.tenant_id AND p.id=o.patient_id
         LEFT JOIN lab_result r ON r.tenant_id=o.tenant_id AND r.order_id=o.id
@@ -818,11 +1491,62 @@ export class Store {
         out.push({
           ...row,
           result_text: row.result_id ? await this.decryptStoredText(db,scope.tenant_id,'lab_result',row.result_id,'result_text',row.result_text) : null,
+          range_flag: row.result_id ? computeLabRangeFlag(row.result_value,row.ref_range_text,row.critical_low,row.critical_high) : null,
           sla: row.status === 'ORDERED' || !row.collected_at ? null
             : labSlaStatus(new Date(row.collected_at).toISOString(),row.tat_target_minutes,new Date(current).toISOString()),
         });
       }
       return {items:out,total,limit,offset};
+    });
+  }
+  async downloadLabReportPdf(scope: Scope,orderId: string) {
+    return this.transaction(scope,async db => {
+      const row = (await db.query(
+        `SELECT o.id,o.test_code,o.sample_barcode,o.collected_at,
+                c.name AS test_name,c.loinc_code,c.sample_type,c.unit AS catalog_unit,c.ref_range_text,c.critical_low,c.critical_high,
+                p.name AS patient_name,p.uhid,p.gender,p.dob,
+                r.id AS result_id,r.status AS result_status,r.result_value,r.result_text,r.unit AS result_unit,r.is_critical,r.verified_at,
+                u.display_name AS verifier_name,u.reg_no AS verifier_reg_no
+         FROM lab_order o
+         JOIN lab_test_catalog c ON c.tenant_id=o.tenant_id AND c.code=o.test_code
+         JOIN patient p ON p.tenant_id=o.tenant_id AND p.id=o.patient_id
+         LEFT JOIN lab_result r ON r.tenant_id=o.tenant_id AND r.order_id=o.id
+         LEFT JOIN staff_user u ON u.id=r.verified_by
+         WHERE o.tenant_id=$1 AND o.branch_id=$2 AND o.id=$3`,
+        [scope.tenant_id,scope.branch_id,orderId],
+      )).rows[0];
+      if (!row) throw new NotFoundException('Lab order not found');
+      if (!row.result_id) throw new ConflictException('No lab result has been recorded for this order yet');
+      if (row.result_status !== 'VERIFIED' && !['doctor','lab_tech','admin'].includes(scope.role)) {
+        throw new ConflictException('Preliminary lab drafts are only available to lab staff and doctors');
+      }
+      const clinic = (await db.query('SELECT t.name AS clinic,b.name AS branch FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id])).rows[0];
+      const decodedText = await this.decryptStoredText(db,scope.tenant_id,'lab_result',row.result_id,'result_text',row.result_text);
+      const rangeFlag = computeLabRangeFlag(row.result_value,row.ref_range_text,row.critical_low,row.critical_high);
+      return renderLabReportPdf({
+        clinic: { clinic: clinic.clinic, branch: clinic.branch },
+        patient: { name: row.patient_name, uhid: row.uhid, gender: row.gender, dob: row.dob },
+        order: {
+          id: row.id,
+          test_code: row.test_code,
+          test_name: row.test_name,
+          loinc_code: row.loinc_code,
+          sample_type: row.sample_type,
+          sample_barcode: row.sample_barcode,
+          collected_at: row.collected_at ? new Date(row.collected_at).toISOString() : null,
+        },
+        result: {
+          status: row.result_status,
+          result_value: row.result_value,
+          result_text: decodedText,
+          unit: row.result_unit ?? row.catalog_unit,
+          ref_range_text: row.ref_range_text,
+          range_flag: rangeFlag,
+          is_critical: Boolean(row.is_critical),
+          verified_at: row.verified_at ? new Date(row.verified_at).toISOString() : null,
+        },
+        verifier: { name: row.verifier_name ?? null, reg_no: row.verifier_reg_no ?? null },
+      });
     });
   }
   async createLabOrder(scope: Scope,input: z.infer<typeof labOrderImport.labOrderInput>,key: string,requestId: string) {
@@ -929,6 +1653,52 @@ export class Store {
     return this.transaction(scope,async db => (await db.query(`SELECT id,sku,generic_name,brand_name,hsn_code,tax_rule_code,schedule_class,reorder_level
       FROM pharmacy_item WHERE active ORDER BY sku`)).rows);
   }
+  async createPharmacyItem(scope: Scope,input: z.infer<typeof labOrderImport.pharmacyItemInput>,key: string,requestId: string) {
+    return this.mutate(scope,'PHARMACY_ITEM_CREATED',key,input,requestId,async db => {
+      const taxRule = await db.query('SELECT 1 FROM tax_rule WHERE tenant_id=$1 AND code=$2 LIMIT 1',[scope.tenant_id,input.tax_rule_code]);
+      if (!taxRule.rowCount) throw new UnprocessableEntityException(`Unknown tax rule: ${input.tax_rule_code}`);
+      return (await db.query(
+        `INSERT INTO pharmacy_item(id,tenant_id,sku,generic_name,brand_name,hsn_code,tax_rule_code,schedule_class,reorder_level)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [randomUUID(),scope.tenant_id,input.sku,input.generic_name,input.brand_name,input.hsn_code,input.tax_rule_code,input.schedule_class,input.reorder_level],
+      )).rows[0];
+    });
+  }
+  async pharmacyStockLedger(scope: Scope,sku?: string) {
+    this.assertRole(scope,['admin','pharmacist']);
+    return this.transaction(scope,async db => (await db.query(
+      `SELECT l.id,l.delta_qty,l.reason,l.ref_id,l.created_at,b.batch_no,i.sku,i.brand_name
+       FROM stock_ledger l
+       JOIN pharmacy_batch b ON b.tenant_id=l.tenant_id AND b.id=l.batch_id
+       JOIN pharmacy_item i ON i.tenant_id=b.tenant_id AND i.id=b.item_id
+       WHERE ($1::text IS NULL OR i.sku=$1)
+       ORDER BY l.created_at DESC,l.id DESC LIMIT 100`,
+      [sku ?? null],
+    )).rows);
+  }
+  async pharmacyPrescriptionForVisit(scope: Scope,visitId: string) {
+    this.assertRole(scope,['admin','pharmacist']);
+    return this.transaction(scope,async db => {
+      const visit = (await db.query(
+        `SELECT v.id,v.patient_id,v.token_no,v.teleconsult,p.name AS patient_name,p.uhid,u.display_name AS doctor_name,u.reg_no AS doctor_reg_no
+         FROM visit v JOIN patient p ON p.id=v.patient_id LEFT JOIN staff_user u ON u.id=v.doctor_id WHERE v.id=$1`,
+        [visitId],
+      )).rows[0];
+      if (!visit) throw new NotFoundException('Visit not found');
+      const doc = (await db.query(
+        `SELECT d.id,v.id AS version_id,v.content,v.signed_at
+         FROM clinical_document d JOIN clinical_document_version v ON v.id=d.signed_version_id
+         WHERE d.visit_id=$1 AND d.status='SIGNED'`,
+        [visitId],
+      )).rows[0];
+      let medications: unknown[] = [];
+      if (doc) {
+        const content = await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_version',doc.version_id,'content',doc.content);
+        medications = Array.isArray(content.medications) ? content.medications : [];
+      }
+      return { visit, signed: Boolean(doc), signed_at: doc?.signed_at ?? null, medications };
+    });
+  }
   async pharmacyBatches(scope: Scope,sku?: string) {
     return this.transaction(scope,async db => (await db.query(`SELECT b.id,b.batch_no,b.expiry_date,b.mrp_paise,b.purchase_paise,b.qty_on_hand,b.quarantined,i.sku,i.brand_name
       FROM pharmacy_batch b JOIN pharmacy_item i ON i.tenant_id=b.tenant_id AND i.id=b.item_id
@@ -945,6 +1715,8 @@ export class Store {
       const today = (await db.query(`SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date AS d`)).rows[0].d as string;
       const billing: { service_code: string; description: string; sac_hsn: string; quantity: number; unit_price_paise: number; tax_rate_bps: number; subtotal: number; tax: number; total: number }[] = [];
       const picks: { sku: string; batchId: string; quantity: number }[] = [];
+      const partialItems: { sku: string; requested_quantity: number; dispensed_quantity: number; remaining_quantity: number }[] = [];
+      const allowPartial = Boolean(input.allow_partial);
       for (const line of input.items) {
         const item = (await db.query(`SELECT id,sku,brand_name,schedule_class,tax_rule_code FROM pharmacy_item
           WHERE tenant_id=$1 AND sku=$2 AND active`,[scope.tenant_id,line.sku])).rows[0] as { id: string; sku: string; brand_name: string; schedule_class: string; tax_rule_code: string } | undefined;
@@ -960,9 +1732,20 @@ export class Store {
           FROM pharmacy_batch WHERE tenant_id=$1 AND branch_id=$2 AND item_id=$3 ORDER BY expiry_date,id FOR UPDATE`,
           [scope.tenant_id,scope.branch_id,item.id])).rows as { id: string; expiry_date: string; qty_on_hand: number; quarantined: boolean; mrp_paise: number }[];
         const batches: FefoBatch[] = batchRows.map(row => ({ id: row.id,expiryDate: row.expiry_date,qtyOnHand: row.qty_on_hand,quarantined: row.quarantined }));
-        let selected: ReturnType<typeof fefoPickBatches>;
-        try { selected = fefoPickBatches(batches,line.quantity,today); }
+        let pickedResult: { picks: { batchId: string; quantity: number }[]; dispensedQuantity: number; remainingQuantity: number };
+        try {
+          pickedResult = allowPartial
+            ? fefoPickBatchesPartial(batches,line.quantity,today,true)
+            : { picks: fefoPickBatches(batches,line.quantity,today), dispensedQuantity: line.quantity, remainingQuantity: 0 };
+        }
         catch (error: unknown) { throw new UnprocessableEntityException((error as Error).message); }
+        const selected = pickedResult.picks;
+        partialItems.push({
+          sku: item.sku,
+          requested_quantity: line.quantity,
+          dispensed_quantity: pickedResult.dispensedQuantity,
+          remaining_quantity: pickedResult.remainingQuantity,
+        });
         const rule = (await db.query(`SELECT sac_hsn,rate_bps FROM tax_rule WHERE tenant_id=$1 AND code=$2
           AND effective_from<=$3 AND (effective_to IS NULL OR effective_to>=$3) ORDER BY effective_from DESC LIMIT 1`,
           [scope.tenant_id,item.tax_rule_code,today])).rows[0] as { sac_hsn: string; rate_bps: number } | undefined;
@@ -995,7 +1778,18 @@ export class Store {
           [randomUUID(),scope.tenant_id,scope.branch_id,invoice.id,line.service_code,line.description,line.sac_hsn,line.quantity,
             line.unit_price_paise,line.tax_rate_bps,line.subtotal,line.tax,line.total]);
       }
-      return { ...dispense, picks, invoice_id: invoice.id, invoice_type: 'PHARMACY' };
+      const dispenseStatus = partialItems.some(p => p.remaining_quantity > 0) ? 'PARTIAL' : 'COMPLETE';
+      return {
+        ...dispense,
+        picks,
+        invoice_id: invoice.id,
+        invoice_type: 'PHARMACY',
+        subtotal_paise: subtotal,
+        tax_paise: tax,
+        total_paise: subtotal + tax,
+        dispense_status: dispenseStatus,
+        partial_items: partialItems,
+      };
     });
   }
   async pharmacyReturns(scope: Scope) {
@@ -1038,16 +1832,16 @@ export class Store {
     return this.transaction(scope,async db => {
       const sales = (await db.query(`SELECT l.tax_rate_bps,l.line_subtotal_paise,l.line_tax_paise
         FROM invoice i JOIN invoice_line l ON l.invoice_id=i.id
-        WHERE i.invoice_type='OPD' AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED')
+        WHERE i.invoice_type IN ('OPD','PHARMACY') AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED')
           AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1`,[date])).rows.map(r => ({ rateBps: r.tax_rate_bps, subtotalPaise: r.line_subtotal_paise, taxPaise: r.line_tax_paise }));
       const payments = (await db.query(`SELECT p.method,COALESCE(SUM(p.amount_paise),0)::int AS total FROM payment p
         JOIN invoice i ON i.id=p.invoice_id
         WHERE p.status='CAPTURED' AND (p.captured_at AT TIME ZONE 'Asia/Kolkata')::date=$1
-          AND i.invoice_type='OPD' AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1 GROUP BY p.method`,[date])).rows.map(r => ({ method: r.method, totalPaise: r.total }));
+          AND i.invoice_type IN ('OPD','PHARMACY') AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date=$1 GROUP BY p.method`,[date])).rows.map(r => ({ method: r.method, totalPaise: r.total }));
       const receipts = (await db.query(`SELECT i.invoice_no,p.method,COALESCE(SUM(p.amount_paise),0)::int AS total FROM payment p
         JOIN invoice i ON i.id=p.invoice_id
         WHERE p.status='CAPTURED' AND (p.captured_at AT TIME ZONE 'Asia/Kolkata')::date=$1
-          AND i.invoice_type='OPD' AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date<$1
+          AND i.invoice_type IN ('OPD','PHARMACY') AND (i.finalized_at AT TIME ZONE 'Asia/Kolkata')::date<$1
           AND i.status NOT IN ('DRAFT','PROVISIONAL','VOIDED') GROUP BY i.invoice_no,p.method`,[date])).rows.map(r => ({ invoiceNo: r.invoice_no, method: r.method, totalPaise: r.total }));
       const branch = (await db.query('SELECT code FROM branch WHERE id=$1',[scope.branch_id])).rows[0];
       const ipdInvoices=(await db.query(`SELECT i.id,i.invoice_no,i.total_paise,i.paid_paise,p.name AS patient_name
@@ -1137,7 +1931,7 @@ export class Store {
     const row = (await pool.query(`INSERT INTO patient_otp_challenge(id,tenant_id,patient_id,phone,code_hash,expires_at)
       VALUES($1,$2,$3,$4,$5,now()+interval '10 minutes') RETURNING id,expires_at`,
       [id,patient.tenant_id,patient.id,input.phone,digest(`${id}:${otp}`)])).rows[0];
-    return process.env.NODE_ENV === 'test' ? { ...row, dev_otp: otp } : { ...row };
+    return (process.env.NODE_ENV === 'test' || process.env.DEV_OTP_ECHO === 'true') ? { ...row, dev_otp: otp } : { ...row };
   }
   async patientOtpPhone(challengeId: string) {
     const row = (await this.adminDb().query('SELECT phone FROM patient_otp_challenge WHERE id=$1',[challengeId])).rows[0];
@@ -1172,6 +1966,31 @@ export class Store {
   async logoutPatient(scope: PatientScope) {
     await this.adminDb().query('DELETE FROM patient_session WHERE token_hash=$1',[scope.token_hash]);
     return { loggedOut: true };
+  }
+  async refreshPatientSession(scope: PatientScope) {
+    const db = await this.adminDb().connect();
+    try {
+      await db.query('BEGIN');
+      const existing = (await db.query(
+        `SELECT tenant_id,branch_id,patient_id,active_patient_id FROM patient_session WHERE token_hash=$1 AND expires_at>now() FOR UPDATE`,
+        [scope.token_hash],
+      )).rows[0];
+      if (!existing) throw new UnauthorizedException();
+      const token = randomBytes(32).toString('base64url');
+      const inserted = (await db.query(
+        `INSERT INTO patient_session(token_hash,tenant_id,branch_id,patient_id,active_patient_id,expires_at)
+         VALUES($1,$2,$3,$4,$5,now()+interval '8 hours') RETURNING expires_at`,
+        [digest(token), existing.tenant_id, existing.branch_id, existing.patient_id, existing.active_patient_id],
+      )).rows[0];
+      await db.query('DELETE FROM patient_session WHERE token_hash=$1', [scope.token_hash]);
+      await db.query('COMMIT');
+      return { token, expiresIn: 28800, expires_at: inserted.expires_at };
+    } catch (e) {
+      await db.query('ROLLBACK');
+      throw e;
+    } finally {
+      db.release();
+    }
   }
   async patientProfiles(scope: PatientScope) {
     return this.patientTransaction(scope,async db => (await db.query(`SELECT p.id,p.uhid,p.name,p.dob,p.gender,
@@ -1221,6 +2040,196 @@ export class Store {
         [scope.tenant_id,abhaCipher,abhaHmac,keyVersion,patientId]);
       return { ...verified, patient_id: patientId };
     });
+  }
+  async patientAppointments(scope: PatientScope) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => (await db.query(
+      `SELECT a.id,a.starts_at,a.ends_at,a.status,u.display_name AS doctor_name,b.name AS branch_name,b.code AS branch_code
+       FROM appointment a
+       JOIN staff_user u ON u.id=a.doctor_id
+       JOIN branch b ON b.id=a.branch_id
+       WHERE a.tenant_id=$1 AND a.patient_id=$2
+       ORDER BY a.starts_at DESC,a.id LIMIT 100`,
+      [scope.tenant_id,patientId],
+    )).rows);
+  }
+  async patientPrescriptions(scope: PatientScope) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => {
+      const rows = (await db.query(
+        `SELECT d.id AS document_id,d.visit_id,v.service_date,v.token_no,
+                ver.id AS version_id,ver.version,ver.content,ver.signed_at,
+                u.display_name AS doctor_name,u.reg_no AS doctor_reg_no
+         FROM clinical_document d
+         JOIN visit v ON v.id=d.visit_id
+         JOIN clinical_document_version ver ON ver.id=d.signed_version_id
+         JOIN staff_user u ON u.id=d.doctor_id
+         WHERE d.tenant_id=$1 AND d.patient_id=$2 AND d.status='SIGNED' AND ver.signed=true
+         ORDER BY ver.signed_at DESC,d.id LIMIT 50`,
+        [scope.tenant_id,patientId],
+      )).rows;
+      const out = [];
+      for (const row of rows) {
+        const content = await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_version',row.version_id,'content',row.content);
+        out.push({
+          document_id: row.document_id,
+          visit_id: row.visit_id,
+          service_date: row.service_date,
+          token_no: row.token_no,
+          version: row.version,
+          signed_at: row.signed_at,
+          doctor_name: row.doctor_name,
+          doctor_reg_no: row.doctor_reg_no,
+          assessment: typeof content.assessment === 'string' ? content.assessment : null,
+          diagnoses: Array.isArray(content.diagnoses) ? content.diagnoses : [],
+          medications: Array.isArray(content.medications) ? content.medications : [],
+          follow_up: content.follow_up ?? null,
+        });
+      }
+      return out;
+    });
+  }
+  async patientDownloadPrescriptionPdf(scope: PatientScope,documentId: string,version: number) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => {
+      const doc = (await db.query(
+        `SELECT d.id,d.status,d.doctor_id,p.name AS patient_name,p.uhid,p.gender,p.dob,u.display_name AS doctor_name,u.reg_no
+         FROM clinical_document d JOIN patient p ON p.id=d.patient_id JOIN staff_user u ON u.id=d.doctor_id
+         WHERE d.tenant_id=$1 AND d.patient_id=$2 AND d.id=$3 AND d.status='SIGNED'`,
+        [scope.tenant_id,patientId,documentId],
+      )).rows[0];
+      if (!doc) throw new NotFoundException('Signed prescription not found');
+      const ver = (await db.query(
+        `SELECT id,version,content,content_hash,signed,signed_at FROM clinical_document_version
+         WHERE document_id=$1 AND version=$2 AND signed=true`,
+        [documentId,version],
+      )).rows[0];
+      if (!ver) throw new NotFoundException('Signed prescription version not found');
+      const clinic = (await db.query('SELECT t.name AS clinic,b.name AS branch FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id])).rows[0];
+      const addenda = (await db.query('SELECT id,content,created_at FROM clinical_document_addendum WHERE document_id=$1 ORDER BY created_at',[documentId])).rows;
+      const decodedAddenda = [];
+      for (const a of addenda) {
+        decodedAddenda.push({
+          content: await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_addendum',a.id,'content',a.content),
+          created_at: new Date(a.created_at).toISOString(),
+        });
+      }
+      return renderPrescriptionPdf({
+        clinic: { clinic: clinic.clinic, branch: clinic.branch },
+        patient: { name: doc.patient_name, uhid: doc.uhid, gender: doc.gender, dob: doc.dob },
+        doctor: { name: doc.doctor_name, reg_no: doc.reg_no },
+        version: ver.version,
+        signed: true,
+        draft: false,
+        signed_at: ver.signed_at ? new Date(ver.signed_at).toISOString() : null,
+        content_hash: ver.content_hash,
+        content: await this.openStoredPhi<Record<string,unknown>>(db,scope.tenant_id,'clinical_document_version',ver.id,'content',ver.content),
+        addenda: decodedAddenda,
+      });
+    });
+  }
+  async patientLabReports(scope: PatientScope) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => {
+      const rows = (await db.query(
+        `SELECT o.id,o.test_code,o.status,o.sample_barcode,o.collected_at,o.created_at,
+                c.name AS test_name,c.unit AS catalog_unit,c.ref_range_text,c.critical_low,c.critical_high,
+                r.id AS result_id,r.result_value,r.result_text,r.unit AS result_unit,r.is_critical,r.verified_at,
+                u.display_name AS verified_by_name
+         FROM lab_order o
+         JOIN lab_test_catalog c ON c.tenant_id=o.tenant_id AND c.code=o.test_code
+         JOIN lab_result r ON r.tenant_id=o.tenant_id AND r.order_id=o.id AND r.status='VERIFIED'
+         LEFT JOIN staff_user u ON u.id=r.verified_by
+         WHERE o.tenant_id=$1 AND o.patient_id=$2 AND o.status='VERIFIED'
+         ORDER BY r.verified_at DESC,o.id LIMIT 50`,
+        [scope.tenant_id,patientId],
+      )).rows;
+      const out = [];
+      for (const row of rows) {
+        out.push({
+          id: row.id,
+          test_code: row.test_code,
+          test_name: row.test_name,
+          status: row.status,
+          sample_barcode: row.sample_barcode,
+          result_value: row.result_value,
+          result_text: await this.decryptStoredText(db,scope.tenant_id,'lab_result',row.result_id,'result_text',row.result_text),
+          unit: row.result_unit ?? row.catalog_unit,
+          ref_range_text: row.ref_range_text,
+          range_flag: computeLabRangeFlag(row.result_value,row.ref_range_text,row.critical_low,row.critical_high),
+          is_critical: Boolean(row.is_critical),
+          verified_at: row.verified_at,
+          verified_by_name: row.verified_by_name,
+        });
+      }
+      return out;
+    });
+  }
+  async patientDownloadLabReportPdf(scope: PatientScope,orderId: string) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => {
+      const row = (await db.query(
+        `SELECT o.id,o.test_code,o.sample_barcode,o.collected_at,
+                c.name AS test_name,c.loinc_code,c.sample_type,c.unit AS catalog_unit,c.ref_range_text,c.critical_low,c.critical_high,
+                p.name AS patient_name,p.uhid,p.gender,p.dob,
+                r.id AS result_id,r.status AS result_status,r.result_value,r.result_text,r.unit AS result_unit,r.is_critical,r.verified_at,
+                u.display_name AS verifier_name,u.reg_no AS verifier_reg_no
+         FROM lab_order o
+         JOIN lab_test_catalog c ON c.tenant_id=o.tenant_id AND c.code=o.test_code
+         JOIN patient p ON p.tenant_id=o.tenant_id AND p.id=o.patient_id
+         JOIN lab_result r ON r.tenant_id=o.tenant_id AND r.order_id=o.id AND r.status='VERIFIED'
+         LEFT JOIN staff_user u ON u.id=r.verified_by
+         WHERE o.tenant_id=$1 AND o.patient_id=$2 AND o.id=$3 AND o.status='VERIFIED'`,
+        [scope.tenant_id,patientId,orderId],
+      )).rows[0];
+      if (!row) throw new NotFoundException('Verified lab report not found');
+      const clinic = (await db.query('SELECT t.name AS clinic,b.name AS branch FROM tenant t JOIN branch b ON b.tenant_id=t.id WHERE b.id=$1',[scope.branch_id])).rows[0];
+      const decodedText = await this.decryptStoredText(db,scope.tenant_id,'lab_result',row.result_id,'result_text',row.result_text);
+      return renderLabReportPdf({
+        clinic: { clinic: clinic.clinic, branch: clinic.branch },
+        patient: { name: row.patient_name, uhid: row.uhid, gender: row.gender, dob: row.dob },
+        order: {
+          id: row.id,
+          test_code: row.test_code,
+          test_name: row.test_name,
+          loinc_code: row.loinc_code,
+          sample_type: row.sample_type,
+          sample_barcode: row.sample_barcode,
+          collected_at: row.collected_at ? new Date(row.collected_at).toISOString() : null,
+        },
+        result: {
+          status: row.result_status,
+          result_value: row.result_value,
+          result_text: decodedText,
+          unit: row.result_unit ?? row.catalog_unit,
+          ref_range_text: row.ref_range_text,
+          range_flag: computeLabRangeFlag(row.result_value,row.ref_range_text,row.critical_low,row.critical_high),
+          is_critical: Boolean(row.is_critical),
+          verified_at: row.verified_at ? new Date(row.verified_at).toISOString() : null,
+        },
+        verifier: { name: row.verifier_name ?? null, reg_no: row.verifier_reg_no ?? null },
+      });
+    });
+  }
+  async patientConsents(scope: PatientScope) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => (await db.query(
+      `SELECT id,purpose,channel,language,active,consent_artefact_id,opt_in_at,withdrawn_at,created_at
+       FROM consent_event WHERE tenant_id=$1 AND patient_id=$2
+       ORDER BY created_at DESC,id DESC LIMIT 50`,
+      [scope.tenant_id,patientId],
+    )).rows);
+  }
+  async recordPatientPortalConsent(
+    scope: PatientScope,
+    input: { purpose: 'ABDM_M2' | 'RX_DELIVERY' | 'APPOINTMENT_REMINDER'; channel: 'ABDM' | 'WHATSAPP'; language: 'en' | 'hi' | 'mr'; active: boolean; consent_artefact_id?: string },
+  ) {
+    const patientId = scope.active_patient_id ?? scope.patient_id;
+    return this.patientTransaction(scope,async db => (await db.query(
+      `INSERT INTO consent_event(id,tenant_id,branch_id,patient_id,purpose,channel,language,active,consent_artefact_id,withdrawn_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $8 THEN NULL ELSE now() END) RETURNING *`,
+      [randomUUID(),scope.tenant_id,scope.branch_id,patientId,input.purpose,input.channel,input.language,input.active,input.consent_artefact_id ?? null],
+    )).rows[0]);
   }
   async enqueueWhatsapp(scope: Scope,input: WhatsappEnqueueInput,key: string,requestId: string) {
     return this.mutate(scope,'WHATSAPP_ENQUEUED',key,input,requestId,async db => {

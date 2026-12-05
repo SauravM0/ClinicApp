@@ -80,6 +80,7 @@ export function BillingView() {
   const [cashAmount, setCashAmount] = useState('');
   const [upiQr, setUpiQr] = useState<UpiQrState | null>(null);
   const [tallyDate, setTallyDate] = useState(todayIstDate);
+  const [selectedLines, setSelectedLines] = useState<{ id: string; service_code: string; description: string; sac_hsn: string; quantity: number; unit_price_paise: number; tax_rate_bps: number; line_subtotal_paise: number; line_tax_paise: number; line_total_paise: number }[]>([]);
 
   const [admissions, setAdmissions] = useState<IpdAdmission[]>([]);
   const [selectedAdmissionId, setSelectedAdmissionId] = useState('');
@@ -176,6 +177,16 @@ export function BillingView() {
 
   const selectedInvoice = invoices.find(inv => inv.id === selectedInvoiceId) ?? null;
   const selectedAdmission = admissions.find(adm => adm.id === selectedAdmissionId) ?? null;
+
+  useEffect(() => {
+    if (!token || !selectedInvoiceId) {
+      setSelectedLines([]);
+      return;
+    }
+    apiRequest<{ lines?: typeof selectedLines }>(`/invoices/${selectedInvoiceId}`, token)
+      .then(detail => setSelectedLines(Array.isArray(detail.lines) ? detail.lines : []))
+      .catch(() => setSelectedLines([]));
+  }, [token, selectedInvoiceId, invoices]);
 
   function handleCreateInvoice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -483,7 +494,52 @@ export function BillingView() {
                 >
                   Create UPI QR
                 </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    void run(async () => {
+                      await downloadApiBlob(
+                        `/invoices/${selectedInvoice.id}/pdf`,
+                        token,
+                        `${selectedInvoice.invoice_no ?? selectedInvoice.id}.pdf`,
+                      );
+                      setNotice('Downloaded GST tax invoice PDF.');
+                    });
+                  }}
+                >
+                  Download GST PDF
+                </button>
               </div>
+              {selectedLines.length > 0 && (
+                <div className="table-wrap" style={{ marginBottom: '0.85rem' }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Item</th>
+                        <th>SAC/HSN</th>
+                        <th>Qty</th>
+                        <th>Taxable</th>
+                        <th>GST</th>
+                        <th>Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedLines.map(line => (
+                        <tr key={line.id}>
+                          <td>{line.description}</td>
+                          <td className="reference">{line.sac_hsn}</td>
+                          <td>{line.quantity}</td>
+                          <td>{rupees(line.line_subtotal_paise)}</td>
+                          <td>{rupees(line.line_tax_paise)} ({(line.tax_rate_bps / 100).toFixed(0)}%)</td>
+                          <td>{rupees(line.line_total_paise)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
               <form onSubmit={handleRecordCash}>
                 <div className="field-row">
                   <label>

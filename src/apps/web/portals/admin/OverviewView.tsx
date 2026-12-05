@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { apiRequest, rupees } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { PortalShell } from '../../shared/PortalShell';
@@ -80,6 +81,81 @@ export function OverviewView() {
               </div>
             </div>
 
+            <h2>Today’s operations</h2>
+            <div className="stats">
+              <div>
+                <strong>{overview.patients_waiting ?? 0}</strong>
+                <span>Patients waiting</span>
+              </div>
+              <div>
+                <strong>{overview.patients_in_consult ?? 0}</strong>
+                <span>In consultation</span>
+              </div>
+              <div>
+                <strong>{overview.active_admissions ?? 0}</strong>
+                <span>Active admissions</span>
+              </div>
+              <div>
+                <strong>{overview.beds_available ?? 0}</strong>
+                <span>Beds available</span>
+              </div>
+            </div>
+
+            <h2>Needs attention</h2>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Area</th>
+                    <th>Current count</th>
+                    <th>Open workspace</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Critical lab alerts</strong></td>
+                    <td>{overview.open_critical_lab_alerts ?? 0} open</td>
+                    <td><Link href="/lab/alerts">Review lab alerts</Link></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Overdue lab orders</strong></td>
+                    <td>{overview.overdue_lab_orders ?? 0} past target time</td>
+                    <td><Link href="/lab/orders">Open lab orders</Link></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Beds in cleaning or maintenance</strong></td>
+                    <td>{overview.beds_unavailable ?? 0}</td>
+                    <td><Link href="/reception/ipd">Open IPD desk</Link></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Inactive staff accounts</strong></td>
+                    <td>{overview.inactive_staff ?? 0}</td>
+                    <td><Link href="/admin/clinic">Manage staff</Link></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Waiting OPD patients</strong></td>
+                    <td>{overview.patients_waiting ?? 0}</td>
+                    <td><Link href="/reception/queue">Open patient queue</Link></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="muted">
+              Counts are branch scoped. Clinical records and professional sign-offs remain attributed to the treating or verifying clinician.
+            </p>
+
+            <h2>Staff coverage</h2>
+            <div className="stats">
+              <div>
+                <strong>{overview.active_staff ?? 0}</strong>
+                <span>Active staff accounts</span>
+              </div>
+              <div>
+                <strong>{overview.inactive_staff ?? 0}</strong>
+                <span>Inactive staff accounts</span>
+              </div>
+            </div>
+
             <h2>Revenue &amp; billing totals</h2>
             <div className="stats">
               <div>
@@ -94,7 +170,63 @@ export function OverviewView() {
                 <strong>{rupees(overview.collected_paise)}</strong>
                 <span>Collected total</span>
               </div>
+              <div>
+                <strong>{rupees(overview.outstanding_paise ?? Math.max(0, overview.billed_paise - overview.collected_paise))}</strong>
+                <span>Outstanding receivables</span>
+              </div>
             </div>
+
+            {overview.revenue_by_type && overview.revenue_by_type.length > 0 && (
+              <div style={{ marginTop: '1.2rem' }}>
+                <h3>Department billing breakdown</h3>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Department</th>
+                        <th>Invoices</th>
+                        <th>Billed</th>
+                        <th>Collected</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overview.revenue_by_type.map(row => (
+                        <tr key={row.invoice_type}>
+                          <td><strong>{row.invoice_type}</strong></td>
+                          <td>{row.count}</td>
+                          <td>{rupees(row.billed_paise)}</td>
+                          <td>{rupees(row.collected_paise)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {overview.payments_by_method && overview.payments_by_method.length > 0 && (
+              <div style={{ marginTop: '1.2rem' }}>
+                <h3>Collections by payment method</h3>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Method</th>
+                        <th>Captured amount</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overview.payments_by_method.map(row => (
+                        <tr key={row.method}>
+                          <td><span className="pill">{row.method}</span></td>
+                          <td>{rupees(row.total_paise)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </>
         )}
       </section>

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { apiRequest } from '../../shared/api';
+import { apiRequest, downloadApiBlob } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { appendUniqueById, type ListPageMetadata } from '../../shared/list-pagination';
 import { PaginationBar } from '../../shared/PaginationBar';
@@ -218,16 +218,36 @@ function LabReviewContent({
                     <td>{order.sla ? <StatusPill value={order.sla} /> : '-'}</td>
                     <td>
                       {formatResult(order)}{' '}
-                      {order.is_critical && <StatusPill value="CRITICAL" />}
+                      {order.range_flag && <StatusPill value={order.range_flag} />}{' '}
+                      {order.is_critical && !order.range_flag?.startsWith('CRITICAL') && <StatusPill value="CRITICAL" />}
+                      {order.ref_range_text && <div className="muted">Ref: {order.ref_range_text}</div>}
                     </td>
                     <td>
-                      {order.status === 'RESULT_DRAFT' && isDoctor ? (
-                        <button type="button" disabled={busy} onClick={() => handleVerifyResult(order)}>
-                          Verify result
-                        </button>
-                      ) : (
-                        <span className="muted">-</span>
-                      )}
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                        {order.status === 'RESULT_DRAFT' && isDoctor && (
+                          <button type="button" disabled={busy} onClick={() => handleVerifyResult(order)}>
+                            Verify result
+                          </button>
+                        )}
+                        {(order.status === 'RESULT_DRAFT' || order.status === 'VERIFIED') && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              void run(async () => {
+                                await downloadApiBlob(`/lab/orders/${order.id}/report`, token, `lab-report-${order.id}.pdf`);
+                                setNotice(`Downloaded lab report for ${order.patient_name}.`);
+                              });
+                            }}
+                          >
+                            Download PDF
+                          </button>
+                        )}
+                        {order.status !== 'RESULT_DRAFT' && order.status !== 'VERIFIED' && (
+                          <span className="muted">-</span>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

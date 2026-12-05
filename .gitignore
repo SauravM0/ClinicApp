@@ -4,9 +4,6 @@
 !**/.env.example
 !**/.env.*.example
 
-# Machine-specific coding-agent connection settings, not application source.
-/.agents/mcp_config.json
-/.gemini/settings.json
 /hospital-app-research/
 
 # Installed dependencies

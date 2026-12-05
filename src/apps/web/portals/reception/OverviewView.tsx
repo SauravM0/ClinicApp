@@ -13,6 +13,9 @@ interface OverviewSnapshot {
   patients: number;
   appointments: number;
   activeVisits: number;
+  waitingDoctor: number;
+  inConsult: number;
+  completedVisits: number;
   availableBeds: number;
 }
 
@@ -31,11 +34,17 @@ export function OverviewView() {
         ipdEnabled ? apiRequest<IpdBed[]>('/ipd/beds', token).catch(() => [] as IpdBed[]) : Promise.resolve([] as IpdBed[]),
       ]);
       const activeVisits = visits.filter(v => v.state !== 'COMPLETED' && v.state !== 'NO_SHOW').length;
+      const waitingDoctor = visits.filter(v => v.state === 'WAITING_DOCTOR').length;
+      const inConsult = visits.filter(v => v.state === 'IN_CONSULT').length;
+      const completedVisits = visits.filter(v => v.state === 'COMPLETED').length;
       const availableBeds = beds.filter(b => b.status === 'AVAILABLE').length;
       setSnapshot({
         patients: overview.patients,
         appointments: overview.appointments_today,
         activeVisits,
+        waitingDoctor,
+        inConsult,
+        completedVisits,
         availableBeds,
       });
     } catch (e) {
@@ -45,6 +54,10 @@ export function OverviewView() {
 
   useEffect(() => {
     void loadOverview();
+    const timer = window.setInterval(() => {
+      void loadOverview();
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, [loadOverview]);
 
   return (
@@ -71,6 +84,18 @@ export function OverviewView() {
           <strong>{snapshot ? snapshot.activeVisits : '—'}</strong>
           <span>Active OPD visits</span>
         </div>
+        <div>
+          <strong>{snapshot ? snapshot.waitingDoctor : '—'}</strong>
+          <span>Waiting for doctor</span>
+        </div>
+        <div>
+          <strong>{snapshot ? snapshot.inConsult : '—'}</strong>
+          <span>In consultation</span>
+        </div>
+        <div>
+          <strong>{snapshot ? snapshot.completedVisits : '—'}</strong>
+          <span>Completed today</span>
+        </div>
         {ipdEnabled && (
           <div>
             <strong>{snapshot ? snapshot.availableBeds : '—'}</strong>
@@ -82,7 +107,9 @@ export function OverviewView() {
       <section className="card">
         <div className="card-title">
           <h2>Quick desk workflows</h2>
-          <span className="pill">OPD &amp; WARD DESK</span>
+          <button type="button" className="secondary" onClick={() => void loadOverview()}>
+            Refresh live state
+          </button>
         </div>
         <p className="muted">Jump directly to registration, scheduling, queue control, billing, or ward desk.</p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>

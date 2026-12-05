@@ -5,9 +5,48 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { apiRequest, downloadApiBlob } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { PortalShell } from '../../shared/PortalShell';
-import type { DraftContent, LabTest, Visit, VisitDetail } from '../../shared/types';
+import type { DraftContent, LabTest, PharmacyItem, Visit, VisitDetail } from '../../shared/types';
 import { usePortalAction } from '../../shared/useAction';
 import { DOCTOR_DEFAULT_EMAIL, DOCTOR_NAV } from './DoctorNav';
+
+interface DiagnosisItem {
+  code: string;
+  display: string;
+  certainty: 'PROVISIONAL' | 'CONFIRMED';
+}
+
+interface TimelineResponse {
+  patient: { id: string; uhid: string; name: string; dob: string | null; gender: string; abha_verified: boolean };
+  visits: {
+    id: string;
+    service_date: string;
+    token_no: number;
+    state: string;
+    doctor_name: string | null;
+    signed_at: string | null;
+    clinical: Record<string, unknown> | null;
+  }[];
+  lab_orders: {
+    id: string;
+    status: string;
+    test_code: string;
+    test_name: string;
+    unit: string;
+    result_value: number | null;
+    result_text: string | null;
+    is_critical: boolean;
+  }[];
+}
+
+const COMMON_ICD10: { code: string; display: string }[] = [
+  { code: 'R50.9', display: 'Fever, unspecified' },
+  { code: 'J06.9', display: 'Acute upper respiratory infection' },
+  { code: 'A09', display: 'Infectious gastroenteritis and colitis' },
+  { code: 'E11.9', display: 'Type 2 diabetes mellitus without complications' },
+  { code: 'I10', display: 'Essential (primary) hypertension' },
+  { code: 'J45.9', display: 'Asthma, unspecified' },
+  { code: 'N39.0', display: 'Urinary tract infection' },
+];
 
 type AllergyStatus = 'UNKNOWN' | 'NONE_REPORTED' | 'KNOWN';
 type ConsultLanguage = 'en' | 'hi' | 'mr';
@@ -213,8 +252,11 @@ function ConsultContent({
 
   const [visits, setVisits] = useState<Visit[]>([]);
   const [labCatalog, setLabCatalog] = useState<LabTest[]>([]);
+  const [pharmacyItems, setPharmacyItems] = useState<PharmacyItem[]>([]);
   const [selectedVisitId, setSelectedVisitId] = useState(queryVisitId);
   const [activeVisit, setActiveVisit] = useState<VisitDetail | null>(null);
+  const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
+  const [fhirPreview, setFhirPreview] = useState<string>('');
   const [loadingVisit, setLoadingVisit] = useState(false);
 
   const [complaintsText, setComplaintsText] = useState('');
@@ -222,6 +264,25 @@ function ConsultContent({
   const [allergyStatus, setAllergyStatus] = useState<AllergyStatus>('UNKNOWN');
   const [language, setLanguage] = useState<ConsultLanguage>('en');
   const [allergiesText, setAllergiesText] = useState('');
+  const [diagnoses, setDiagnoses] = useState<DiagnosisItem[]>([]);
+  const [icdSelect, setIcdSelect] = useState(COMMON_ICD10[0].code);
+  const [icdCode, setIcdCode] = useState(COMMON_ICD10[0].code);
+  const [icdDisplay, setIcdDisplay] = useState(COMMON_ICD10[0].display);
+  const [icdCertainty, setIcdCertainty] = useState<'PROVISIONAL' | 'CONFIRMED'>('PROVISIONAL');
+
+  const [vitalBp, setVitalBp] = useState('');
+  const [vitalPulse, setVitalPulse] = useState('');
+  const [vitalTemp, setVitalTemp] = useState('');
+  const [vitalSpo2, setVitalSpo2] = useState('');
+  const [vitalWeight, setVitalWeight] = useState('');
+
+  const [rxDrug, setRxDrug] = useState('');
+  const [rxDose, setRxDose] = useState('1 tab');
+  const [rxRoute, setRxRoute] = useState('PO');
+  const [rxFreq, setRxFreq] = useState('BD');
+  const [rxDur, setRxDur] = useState('5 days');
+  const [rxInst, setRxInst] = useState('After food');
+
   const [assessment, setAssessment] = useState('');
   const [medicationsText, setMedicationsText] = useState('');
   const [followDate, setFollowDate] = useState('');
@@ -245,6 +306,23 @@ function ConsultContent({
     setAllergyStatus(readAllergyStatus(content?.allergy_status));
     setLanguage(readLanguage(content?.language));
     setAllergiesText(formatAllergies(content));
+    const rawDiag = Array.isArray(content?.diagnoses) ? content.diagnoses : [];
+    setDiagnoses(
+      rawDiag
+        .map(item => {
+          const rec = asRecord(item);
+          if (!rec) return null;
+          const code = asString(rec.code);
+          const display = asString(rec.display);
+          if (!code || !display) return null;
+          return {
+            code,
+            display,
+            certainty: (rec.certainty === 'CONFIRMED' ? 'CONFIRMED' : 'PROVISIONAL') as 'PROVISIONAL' | 'CONFIRMED',
+          };
+        })
+        .filter((d): d is DiagnosisItem => d !== null),
+    );
     setAssessment(asString(content?.assessment));
     setMedicationsText(formatMedications(content));
     setFollowDate(asString(followUp?.date));
@@ -254,12 +332,17 @@ function ConsultContent({
   const loadReferenceData = useCallback(async () => {
     if (!token) return;
     try {
-      const [visitList, tests] = await Promise.all([
+      const [visitList, tests, drugs] = await Promise.all([
         apiRequest<Visit[]>('/visits?limit=100&offset=0', token),
         labEnabled ? apiRequest<LabTest[]>('/lab/catalog', token).catch(() => [] as LabTest[]) : Promise.resolve([] as LabTest[]),
+        apiRequest<PharmacyItem[]>('/pharmacy/items', token).catch(() => [] as PharmacyItem[]),
       ]);
       setVisits(visitList);
       setLabCatalog(tests);
+      setPharmacyItems(drugs);
+      if (drugs.length > 0) {
+        setRxDrug(prev => prev || drugs[0].brand_name);
+      }
       if (tests.length > 0) {
         setSelectedTestCode(prev => prev || tests[0].code);
       }
@@ -272,16 +355,22 @@ function ConsultContent({
     async (visitId: string) => {
       if (!token || !visitId) {
         setActiveVisit(null);
+        setTimeline(null);
+        setFhirPreview('');
         hydrateDraftForm(null);
         return;
       }
       setLoadingVisit(true);
+      setFhirPreview('');
       try {
         const detail = await apiRequest<VisitDetail>(`/visits/${visitId}`, token);
         setActiveVisit(detail);
         hydrateDraftForm(detail);
+        const tl = await apiRequest<TimelineResponse>(`/patients/${detail.patient_id}/timeline`, token).catch(() => null);
+        setTimeline(tl && Array.isArray(tl.visits) ? { ...tl, lab_orders: Array.isArray(tl.lab_orders) ? tl.lab_orders : [] } : null);
       } catch (err) {
         setActiveVisit(null);
+        setTimeline(null);
         setError(err instanceof Error ? err.message : 'Unable to load visit details');
       } finally {
         setLoadingVisit(false);
@@ -325,6 +414,7 @@ function ConsultContent({
         observations,
         allergy_status: allergyStatus,
         allergies,
+        ...(diagnoses.length > 0 ? { diagnoses } : {}),
         ...(trimmedAssessment ? { assessment: trimmedAssessment } : {}),
         medications,
         ...(followUp ? { follow_up: followUp } : {}),
@@ -520,6 +610,48 @@ function ConsultContent({
                 />
               </label>
 
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(95px, 1fr))', gap: '0.5rem', marginBottom: '0.5rem' }}>
+                <label>
+                  BP (mmHg)
+                  <input value={vitalBp} onChange={e => setVitalBp(e.target.value)} placeholder="120/80" disabled={busy || isSigned} />
+                </label>
+                <label>
+                  Pulse (bpm)
+                  <input value={vitalPulse} onChange={e => setVitalPulse(e.target.value)} placeholder="78" disabled={busy || isSigned} />
+                </label>
+                <label>
+                  Temp (°F)
+                  <input value={vitalTemp} onChange={e => setVitalTemp(e.target.value)} placeholder="98.6" disabled={busy || isSigned} />
+                </label>
+                <label>
+                  SpO2 (%)
+                  <input value={vitalSpo2} onChange={e => setVitalSpo2(e.target.value)} placeholder="99" disabled={busy || isSigned} />
+                </label>
+                <label>
+                  Weight (kg)
+                  <input value={vitalWeight} onChange={e => setVitalWeight(e.target.value)} placeholder="68" disabled={busy || isSigned} />
+                </label>
+              </div>
+              <div style={{ marginBottom: '0.6rem' }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy || isSigned}
+                  onClick={() => {
+                    const lines: string[] = [];
+                    if (vitalBp.trim()) lines.push(`${vitalBp.trim()} | mmHg | BP`);
+                    if (vitalPulse.trim()) lines.push(`${vitalPulse.trim()} | bpm | PULSE`);
+                    if (vitalTemp.trim()) lines.push(`${vitalTemp.trim()} | F | TEMP`);
+                    if (vitalSpo2.trim()) lines.push(`${vitalSpo2.trim()} | % | SPO2`);
+                    if (vitalWeight.trim()) lines.push(`${vitalWeight.trim()} | kg | WEIGHT`);
+                    if (lines.length === 0) return;
+                    setObservationsText(prev => (prev.trim() ? `${prev.trim()}\n${lines.join('\n')}` : lines.join('\n')));
+                    setVitalBp(''); setVitalPulse(''); setVitalTemp(''); setVitalSpo2(''); setVitalWeight('');
+                  }}
+                >
+                  Add vitals to note
+                </button>
+              </div>
               <label>
                 Observations / Vitals <span>(value | unit | code)</span>
                 <textarea
@@ -570,6 +702,83 @@ function ConsultContent({
                 />
               </label>
 
+              <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.75rem', marginBottom: '0.75rem' }}>
+                <div className="field-row">
+                  <label>
+                    Quick ICD-10 diagnosis
+                    <select
+                      value={icdSelect}
+                      disabled={busy || isSigned}
+                      onChange={e => {
+                        const code = e.target.value;
+                        setIcdSelect(code);
+                        const match = COMMON_ICD10.find(x => x.code === code);
+                        if (match) {
+                          setIcdCode(match.code);
+                          setIcdDisplay(match.display);
+                        }
+                      }}
+                    >
+                      {COMMON_ICD10.map(item => (
+                        <option key={item.code} value={item.code}>
+                          {item.code} — {item.display}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Certainty
+                    <select
+                      value={icdCertainty}
+                      disabled={busy || isSigned}
+                      onChange={e => setIcdCertainty(e.target.value as 'PROVISIONAL' | 'CONFIRMED')}
+                    >
+                      <option value="PROVISIONAL">PROVISIONAL</option>
+                      <option value="CONFIRMED">CONFIRMED</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="field-row">
+                  <label>
+                    ICD-10 code
+                    <input value={icdCode} onChange={e => setIcdCode(e.target.value)} disabled={busy || isSigned} maxLength={20} />
+                  </label>
+                  <label>
+                    Diagnosis label
+                    <input value={icdDisplay} onChange={e => setIcdDisplay(e.target.value)} disabled={busy || isSigned} maxLength={250} />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy || isSigned || !icdCode.trim() || !icdDisplay.trim()}
+                  onClick={() => {
+                    setDiagnoses(prev => [...prev, { code: icdCode.trim(), display: icdDisplay.trim(), certainty: icdCertainty }]);
+                  }}
+                >
+                  Add ICD-10 diagnosis
+                </button>
+                {diagnoses.length > 0 && (
+                  <ul style={{ marginTop: '0.5rem', marginBottom: 0 }}>
+                    {diagnoses.map((d, idx) => (
+                      <li key={`${d.code}-${idx}`} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginBottom: '0.25rem' }}>
+                        <span className="pill">{d.code}</span>
+                        <span>{d.display} ({d.certainty})</span>
+                        {!isSigned && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => setDiagnoses(prev => prev.filter((_, i) => i !== idx))}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
               <label>
                 Assessment
                 <textarea
@@ -580,6 +789,76 @@ function ConsultContent({
                   disabled={busy || isSigned}
                 />
               </label>
+
+              <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.75rem', marginBottom: '0.75rem' }}>
+                <div className="field-row">
+                  <label>
+                    Formulary / Drug search
+                    <input
+                      list="clinic-drug-catalog"
+                      value={rxDrug}
+                      onChange={e => setRxDrug(e.target.value)}
+                      placeholder="Type or select medicine"
+                      disabled={busy || isSigned}
+                    />
+                    <datalist id="clinic-drug-catalog">
+                      {pharmacyItems.map(item => (
+                        <option key={item.id} value={item.brand_name}>
+                          {item.sku} ({item.schedule_class})
+                        </option>
+                      ))}
+                    </datalist>
+                  </label>
+                  <label>
+                    Dose
+                    <input value={rxDose} onChange={e => setRxDose(e.target.value)} disabled={busy || isSigned} />
+                  </label>
+                  <label>
+                    Route
+                    <select value={rxRoute} onChange={e => setRxRoute(e.target.value)} disabled={busy || isSigned}>
+                      <option value="PO">PO</option>
+                      <option value="IV">IV</option>
+                      <option value="IM">IM</option>
+                      <option value="TOPICAL">TOPICAL</option>
+                      <option value="INHALED">INHALED</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="field-row">
+                  <label>
+                    Frequency
+                    <select value={rxFreq} onChange={e => setRxFreq(e.target.value)} disabled={busy || isSigned}>
+                      <option value="OD">OD (Once daily)</option>
+                      <option value="BD">BD (Twice daily)</option>
+                      <option value="TDS">TDS (Thrice daily)</option>
+                      <option value="QID">QID (4 times daily)</option>
+                      <option value="HS">HS (Bedtime)</option>
+                      <option value="SOS">SOS (As needed)</option>
+                    </select>
+                  </label>
+                  <label>
+                    Duration
+                    <input value={rxDur} onChange={e => setRxDur(e.target.value)} disabled={busy || isSigned} />
+                  </label>
+                  <label>
+                    Instructions
+                    <input value={rxInst} onChange={e => setRxInst(e.target.value)} disabled={busy || isSigned} />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy || isSigned || !rxDrug.trim()}
+                  onClick={() => {
+                    const line = [rxDrug.trim(), rxDose.trim() || '1 tab', rxRoute, rxFreq, rxDur.trim() || '5 days', rxInst.trim()]
+                      .filter(Boolean)
+                      .join(' | ');
+                    setMedicationsText(prev => (prev.trim() ? `${prev.trim()}\n${line}` : line));
+                  }}
+                >
+                  Add medicine to e-Rx
+                </button>
+              </div>
 
               <label>
                 Medications <span>(name | dose | route | frequency | duration | instructions)</span>
@@ -723,6 +1002,70 @@ function ConsultContent({
                 )}
               </section>
             )}
+
+            <section className="card">
+              <div className="card-title">
+                <h2>FHIR R4 Bundle</h2>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    if (!activeVisit) return;
+                    void run(async () => {
+                      const bundle = await apiRequest<Record<string, unknown>>(`/visits/${activeVisit.id}/fhir`, token);
+                      setFhirPreview(JSON.stringify(bundle, null, 2));
+                    });
+                  }}
+                >
+                  Inspect FHIR R4
+                </button>
+              </div>
+              {fhirPreview ? (
+                <pre style={{ maxHeight: '220px', overflow: 'auto', fontSize: '0.75rem', background: '#f8fafc', padding: '0.6rem', borderRadius: '6px' }}>
+                  {fhirPreview}
+                </pre>
+              ) : (
+                <p className="muted" style={{ margin: 0 }}>Preview Medplum FHIR R4 Encounter, Observation, Condition &amp; MedicationRequest resources.</p>
+              )}
+            </section>
+
+            <section className="card">
+              <div className="card-title">
+                <h2>Patient clinical timeline</h2>
+                <span className="pill">{timeline?.visits?.length ?? 0} visits</span>
+              </div>
+              {!timeline ? (
+                <p className="empty">Timeline unavailable.</p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.6rem', maxHeight: '260px', overflowY: 'auto' }}>
+                  {(timeline.visits ?? []).map(item => (
+                    <div key={item.id} style={{ borderBottom: '1px solid #e2e8f0', paddingBottom: '0.5rem' }}>
+                      <div>
+                        <strong>{item.service_date}</strong> · Token #{item.token_no} · <span className="pill">{item.state}</span>
+                      </div>
+                      <div className="muted">
+                        Doctor: {item.doctor_name ?? 'Unassigned'}
+                        {item.clinical && typeof item.clinical.assessment === 'string' && ` · ${item.clinical.assessment}`}
+                      </div>
+                    </div>
+                  ))}
+                  {(timeline.lab_orders ?? []).length > 0 && (
+                    <div>
+                      <strong>Recent lab results</strong>
+                      <ul style={{ margin: '0.35rem 0 0', paddingLeft: '1.1rem' }}>
+                        {(timeline.lab_orders ?? []).map(lo => (
+                          <li key={lo.id}>
+                            {lo.test_code}: {lo.result_text ?? (lo.result_value !== null ? `${lo.result_value} ${lo.unit}` : lo.status)}
+                            {lo.is_critical ? ' [CRITICAL]' : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
           </div>
         </div>
       )}

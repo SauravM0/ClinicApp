@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useState, type FormEvent } from 'react';
 import { useClinicAuth } from './auth';
 import type { Context } from './types';
@@ -111,6 +112,11 @@ export function LoginScreen({
           Demo accounts and the generated local password are described in the project README. Do not enter real patient
           information.
         </p>
+        <div style={{ marginTop: '0.75rem' }}>
+          <Link href="/patient" className="btn-link">
+            Patient Portal (OTP Login)
+          </Link>
+        </div>
       </section>
     </main>
   );

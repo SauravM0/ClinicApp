@@ -15,6 +15,11 @@ const allergy = z.strictObject({
   reaction: z.string().trim().max(200).optional(),
   severity: z.string().trim().max(50).optional(),
 });
+const diagnosis = z.strictObject({
+  code: z.string().trim().min(1).max(20),
+  display: z.string().trim().min(1).max(250),
+  certainty: z.enum(['PROVISIONAL', 'CONFIRMED']).default('PROVISIONAL'),
+});
 const medication = z.strictObject({
   display_name: z.string().trim().min(1).max(200),
   dose: z.string().trim().min(1).max(100),
@@ -29,6 +34,7 @@ const consultationFields = z.strictObject({
   observations: z.array(observation).max(100).default([]),
   allergy_status: z.enum(['UNKNOWN', 'NONE_REPORTED', 'KNOWN']).default('UNKNOWN'),
   allergies: z.array(allergy).max(50).default([]),
+  diagnoses: z.array(diagnosis).max(20).optional(),
   assessment: z.string().trim().max(5000).optional(),
   medications: z.array(medication).max(50).default([]),
   follow_up: z.strictObject({

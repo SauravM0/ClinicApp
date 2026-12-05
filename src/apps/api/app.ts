@@ -7,7 +7,7 @@ import { z, ZodError } from 'zod';
 import { getDisplayString } from '@medplum/core';
 import { Store, type PatientScope, type Scope } from './store';
 import { reportErrorToGlitchTip } from '../../packages/observability/glitchtip';
-import { patientInput, appointmentInput, toFhirPatient } from '../../packages/contracts/registration';
+import { patientInput, patientUpdateInput, appointmentInput, rescheduleAppointmentInput, toFhirPatient } from '../../packages/contracts/registration';
 import { addendumInput, checkInInput, draftInput, reassignInput, signInput, transitionInput } from '../../packages/contracts/consultation';
 import { cashPaymentInput, finalizeInput, invoiceInput, orderInput } from '../../packages/contracts/billing';
 import {
@@ -16,6 +16,7 @@ import {
   labResultDraftInput,
   labSampleInput,
   pharmacyDispenseInput,
+  pharmacyItemInput,
   pharmacyStockReceiptInput,
   pharmacyReturnInput,
   pharmacyReturnInspectInput,
@@ -36,6 +37,12 @@ import { dischargeCompleteInput, tpaAdjudicateInput, tpaSettleInput, tpaSubmitIn
 import { branchModuleKeys } from '../../packages/contracts/enterprise-modules';
 type ScopedRequest = Request & { scope: Scope; patientScope?: PatientScope; requestId: string };
 type PatientRequest = Request & { patientScope: PatientScope; requestId: string };
+function clientIp(req: Request): string {
+  const forwarded = req.header('x-forwarded-for');
+  const raw = (forwarded ? forwarded.split(',')[0] : undefined) ?? req.ip ?? req.socket.remoteAddress ?? 'unknown';
+  const trimmed = raw.trim();
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
 function key(req: Request) {
   const value = req.header('Idempotency-Key');
   if (!value || !/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new BadRequestException('Idempotency-Key required (1–100 letters, digits, underscores or hyphens)');
@@ -51,24 +58,6 @@ function exposePage<T>(res: Response,page: {items:T[];total:number;limit:number;
   res.setHeader('X-Offset',String(page.offset));
   if (page.offset+page.items.length<page.total) res.setHeader('X-Next-Offset',String(page.offset+page.items.length));
   return page.items;
-}
-type PatientRateAction = 'request' | 'verify';
-const patientRateLimits = new Map<string,{ count:number; until:number }>();
-const patientRateKey = (ip: string, phone: string, action: PatientRateAction) => `${action}:${ip}:${phone}`;
-function assertPatientRateLimit(ip: string, phone: string, action: PatientRateAction) {
-  const now = Date.now();
-  for (const [k,v] of patientRateLimits) if (v.until < now) patientRateLimits.delete(k);
-  if (patientRateLimits.size > 10000) patientRateLimits.clear();
-  const k = patientRateKey(ip,phone,action);
-  const record = patientRateLimits.get(k) ?? { count: 0, until: now + 900000 };
-  if (record.count >= 5) throw new HttpException('Too many patient OTP attempts',429);
-  patientRateLimits.set(k,record);
-}
-function markPatientRateAttempt(ip: string, phone: string, action: PatientRateAction) {
-  const k = patientRateKey(ip,phone,action);
-  const record = patientRateLimits.get(k) ?? { count: 0, until: Date.now() + 900000 };
-  record.count++;
-  patientRateLimits.set(k,record);
 }
 @Catch()
 class SafeErrors implements ExceptionFilter {
@@ -86,11 +75,17 @@ class SafeErrors implements ExceptionFilter {
 class ClinicController {
   constructor(@Inject(Store) private readonly store: Store) {}
   @Get('health') health() { return this.store.health(); }
-  @Post('auth/login') login(@Body() body: unknown) {
+  @Post('auth/login') login(@Req() req: ScopedRequest,@Body() body: unknown) {
     const data = z.strictObject({ email:z.email().max(200), password:z.string().min(1).max(200), branchCode:z.string().min(1).max(20) }).parse(body);
-    return this.store.login(data.email.toLowerCase(),data.password,data.branchCode);
+    return this.store.login(data.email.toLowerCase(),data.password,data.branchCode,clientIp(req),req.requestId);
   }
-  @Post('auth/logout') logout(@Req() req: ScopedRequest) { return this.store.logout(req.scope); }
+  @Post('auth/refresh') refresh(@Req() req: ScopedRequest) {
+    return this.store.refreshSession(req.scope,req.requestId,clientIp(req));
+  }
+  @Get('auth/session') session(@Req() req: ScopedRequest) {
+    return this.store.sessionInfo(req.scope);
+  }
+  @Post('auth/logout') logout(@Req() req: ScopedRequest) { return this.store.logout(req.scope,req.requestId,clientIp(req)); }
   @Get('context') context(@Req() req: ScopedRequest) { return this.store.context(req.scope); }
   @Get('modules') branchModules(@Req() req: ScopedRequest) { return this.store.branchModules(req.scope); }
   @Post('admin/modules/:key') updateBranchModule(@Req() req: ScopedRequest,@Param('key') moduleKey: string,@Body() body: unknown) {
@@ -103,6 +98,12 @@ class ClinicController {
   }
   @Post('patients') register(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.register(req.scope,patientInput.parse(body),key(req),req.requestId); }
   @Get('patients/:id') patient(@Req() req: ScopedRequest,@Param('id') id: string) { return this.store.patient(req.scope,z.uuid().parse(id)); }
+  @Put('patients/:id') updatePatient(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.updatePatient(req.scope,z.uuid().parse(id),patientUpdateInput.parse(body),key(req),req.requestId);
+  }
+  @Get('patients/:id/timeline') patientTimeline(@Req() req: ScopedRequest,@Param('id') id: string) {
+    return this.store.patientTimeline(req.scope,z.uuid().parse(id));
+  }
   @Get('patients/:id/fhir') async fhir(@Req() req: ScopedRequest,@Param('id') id: string) {
     const p = await this.store.patient(req.scope,z.uuid().parse(id));
     const resource = toFhirPatient(p);
@@ -111,12 +112,75 @@ class ClinicController {
     return resource;
   }
   @Get('doctors') doctors(@Req() req: ScopedRequest) { return this.store.doctors(req.scope); }
-  @Get('appointments') appointments(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
-    const page=pageParams(limit,offset); return this.store.appointments(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  @Get('appointments') appointments(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string,@Query('doctor_id') doctorId?: string,@Query('status') status?: string,@Query('date') date?: string) {
+    const page=pageParams(limit,offset);
+    const parsedDoctor = doctorId ? z.uuid().parse(doctorId) : undefined;
+    const parsedStatus = status ? z.enum(['BOOKED','CANCELLED']).parse(status) : undefined;
+    const parsedDate = date ? z.iso.date().parse(date) : undefined;
+    return this.store.appointments(req.scope,page.limit,page.offset,{ doctorId: parsedDoctor, status: parsedStatus, date: parsedDate }).then(result=>exposePage(res,result));
   }
   @Post('appointments') book(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.book(req.scope,appointmentInput.parse(body),key(req),req.requestId); }
+  @Post('appointments/:id/reschedule') rescheduleAppointment(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    return this.store.rescheduleAppointment(req.scope,z.uuid().parse(id),rescheduleAppointmentInput.parse(body),key(req),req.requestId);
+  }
+  @Post('appointments/:id/cancel') cancelAppointment(@Req() req: ScopedRequest,@Param('id') id: string) {
+    return this.store.cancelAppointment(req.scope,z.uuid().parse(id),key(req),req.requestId);
+  }
   @Get('audit') audit(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
     const page=pageParams(limit,offset); return this.store.audit(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
+  @Get('admin/security-audit') securityAudit(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
+    const page=pageParams(limit,offset); return this.store.securityAudit(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
+  @Get('admin/staff') adminStaff(@Req() req: ScopedRequest) {
+    return this.store.adminStaff(req.scope);
+  }
+  @Post('admin/staff') onboardStaff(@Req() req: ScopedRequest,@Body() body: unknown) {
+    const data = z.strictObject({
+      email: z.email().max(200),
+      display_name: z.string().trim().min(2).max(160),
+      password: z.string().min(8).max(200),
+      role: z.enum(['reception','doctor','billing','lab_tech','pharmacist','nurse']),
+      reg_no: z.string().trim().min(4).max(30).optional(),
+    }).parse(body);
+    if (data.role === 'doctor' && !data.reg_no) throw new BadRequestException('Doctor registration number is required');
+    return this.store.onboardStaff(req.scope,data,key(req),req.requestId);
+  }
+  @Put('admin/staff/:id') updateStaff(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    const data = z.strictObject({ active: z.boolean() }).parse(body);
+    return this.store.updateStaff(req.scope,z.uuid().parse(id),data,key(req),req.requestId);
+  }
+  @Post('admin/doctors') onboardDoctor(@Req() req: ScopedRequest,@Body() body: unknown) {
+    const data = z.strictObject({
+      email: z.email().max(200),
+      display_name: z.string().trim().min(2).max(160),
+      password: z.string().min(8).max(200),
+      reg_no: z.string().trim().min(4).max(30),
+    }).parse(body);
+    return this.store.onboardDoctor(req.scope,data,key(req),req.requestId);
+  }
+  @Put('admin/doctors/:id') updateDoctor(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
+    const data = z.strictObject({
+      display_name: z.string().trim().min(2).max(160).optional(),
+      reg_no: z.string().trim().min(4).max(30).optional(),
+      active: z.boolean().optional(),
+    }).parse(body);
+    return this.store.updateDoctor(req.scope,z.uuid().parse(id),data,key(req),req.requestId);
+  }
+  @Get('admin/clinic-config') getClinicConfig(@Req() req: ScopedRequest) {
+    return this.store.clinicConfig(req.scope);
+  }
+  @Put('admin/clinic-config') updateClinicConfig(@Req() req: ScopedRequest,@Body() body: unknown) {
+    const data = z.strictObject({
+      legal_name: z.string().trim().min(2).max(160),
+      gstin: z.string().trim().regex(/^[0-9A-Z]{15}$/, 'GSTIN must be 15 alphanumeric characters').nullable().optional(),
+      address: z.string().trim().max(300).nullable().optional(),
+      phone: z.string().trim().max(20).nullable().optional(),
+      upi_vpa: z.string().trim().min(3).max(100),
+      invoice_footer: z.string().trim().max(300).nullable().optional(),
+      default_slot_minutes: z.number().int().min(5).max(120).default(15),
+    }).parse(body);
+    return this.store.updateClinicConfig(req.scope,data,key(req),req.requestId);
   }
   @Get('visits') visits(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string,@Query('q') q?: string,@Query('state') state?: string,@Query('doctor_id') doctorId?: string) {
     const page=pageParams(limit,offset);
@@ -127,6 +191,7 @@ class ClinicController {
   }
   @Get('analytics/overview') analyticsOverview(@Req() req: ScopedRequest) { return this.store.analyticsOverview(req.scope); }
   @Get('visits/:id') visit(@Req() req: ScopedRequest,@Param('id') id: string) { return this.store.visitDetail(req.scope,z.uuid().parse(id)); }
+  @Get('visits/:id/fhir') visitFhir(@Req() req: ScopedRequest,@Param('id') id: string) { return this.store.visitFhirBundle(req.scope,z.uuid().parse(id)); }
   @Post('visits/check-in') checkIn(@Req() req: ScopedRequest,@Body() body: unknown) { return this.store.checkIn(req.scope,checkInInput.parse(body),key(req),req.requestId); }
   @Post('visits/:id/transitions') transition(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
     return this.store.transition(req.scope,z.uuid().parse(id),transitionInput.parse(body),key(req),req.requestId);
@@ -154,6 +219,16 @@ class ClinicController {
   @Get('billing/services') services(@Req() req: ScopedRequest) { return this.store.services(req.scope); }
   @Get('invoices') invoices(@Req() req: ScopedRequest,@Res({passthrough:true}) res: Response,@Query('limit') limit?: string,@Query('offset') offset?: string) {
     const page=pageParams(limit,offset); return this.store.invoices(req.scope,page.limit,page.offset).then(result=>exposePage(res,result));
+  }
+  @Get('invoices/:id') invoiceDetail(@Req() req: ScopedRequest,@Param('id') id: string) {
+    return this.store.invoiceDetail(req.scope,z.uuid().parse(id));
+  }
+  @Get('invoices/:id/pdf') async invoicePdf(@Req() req: ScopedRequest,@Param('id') id: string,@Res() res: Response) {
+    const invoiceId = z.uuid().parse(id);
+    const pdf = await this.store.downloadInvoicePdf(req.scope,invoiceId);
+    res.setHeader('Content-Type','application/pdf');
+    res.setHeader('Content-Disposition',`attachment; filename="invoice-${invoiceId}.pdf"`);
+    res.send(pdf);
   }
   @Post('invoices') createInvoice(@Req() req: ScopedRequest,@Body() body: unknown) {
     return this.store.createInvoice(req.scope,invoiceInput.parse(body),key(req),req.requestId);
@@ -198,6 +273,13 @@ class ClinicController {
     labEmptyInput.parse(body);
     return this.store.verifyLabResult(req.scope,z.uuid().parse(id),key(req),req.requestId);
   }
+  @Get('lab/orders/:id/report') async downloadLabReport(@Req() req: ScopedRequest,@Param('id') id: string,@Res() res: Response) {
+    const orderId = z.uuid().parse(id);
+    const pdf = await this.store.downloadLabReportPdf(req.scope,orderId);
+    res.setHeader('Content-Type','application/pdf');
+    res.setHeader('Content-Disposition',`attachment; filename="lab-report-${orderId}.pdf"`);
+    res.send(pdf);
+  }
   @Get('lab/critical-alerts') labCriticalAlerts(@Req() req: ScopedRequest,@Query('patient_id') patientId?: string) {
     return this.store.labCriticalAlerts(req.scope,typeof patientId === 'string' ? z.uuid().parse(patientId) : undefined);
   }
@@ -206,6 +288,15 @@ class ClinicController {
     return this.store.acknowledgeCriticalAlert(req.scope,z.uuid().parse(id),key(req),req.requestId);
   }
   @Get('pharmacy/items') pharmacyItems(@Req() req: ScopedRequest) { return this.store.pharmacyItems(req.scope); }
+  @Post('pharmacy/items') createPharmacyItem(@Req() req: ScopedRequest,@Body() body: unknown) {
+    return this.store.createPharmacyItem(req.scope,pharmacyItemInput.parse(body),key(req),req.requestId);
+  }
+  @Get('pharmacy/ledger') pharmacyLedger(@Req() req: ScopedRequest,@Query('sku') sku?: string) {
+    return this.store.pharmacyStockLedger(req.scope,typeof sku === 'string' && sku.trim() ? sku.trim().slice(0,60) : undefined);
+  }
+  @Get('pharmacy/prescriptions') pharmacyPrescriptions(@Req() req: ScopedRequest,@Query('visit_id') visitId: string) {
+    return this.store.pharmacyPrescriptionForVisit(req.scope,z.uuid().parse(visitId));
+  }
   @Get('pharmacy/batches') pharmacyBatches(@Req() req: ScopedRequest,@Query('sku') sku?: string) {
     return this.store.pharmacyBatches(req.scope,typeof sku === 'string' && sku.trim() ? sku.trim().slice(0,60) : undefined);
   }
@@ -288,20 +379,30 @@ class ClinicController {
   @Post('ipd/beds/:id/clean') cleanBed(@Req() req: ScopedRequest,@Param('id') id: string,@Body() body: unknown) {
     return this.store.cleanBed(req.scope,z.uuid().parse(id),bedCleanInput.parse(body),key(req),req.requestId);
   }
-  @Post('patient/auth/otp/request') patientOtpRequest(@Req() req: Request,@Body() body: unknown) {
+  @Post('patient/auth/otp/request') async patientOtpRequest(@Req() req: Request,@Body() body: unknown) {
     const data = z.strictObject({ phone:z.string().regex(/^\+?[0-9]{10,15}$/), uhid:z.string().min(1).max(40) }).parse(body);
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-    assertPatientRateLimit(ip,data.phone,'request');
-    markPatientRateAttempt(ip,data.phone,'request');
+    const ip = clientIp(req);
+    if (!await this.store.consumePatientOtpAttempt(ip,data.phone,'request',false)) throw new HttpException('Too many patient OTP attempts',429);
+    await this.store.consumePatientOtpAttempt(ip,data.phone,'request',true);
     return this.store.requestPatientOtp(data);
   }
   @Post('patient/auth/otp/verify') async patientOtpVerify(@Req() req: Request,@Body() body: unknown) {
     const data = z.strictObject({ challenge_id:z.uuid(), otp:z.string().regex(/^\d{6}$/) }).parse(body);
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const ip = clientIp(req);
     const phone = await this.store.patientOtpPhone(data.challenge_id);
-    if (phone) assertPatientRateLimit(ip,phone,'verify');
-    try { return await this.store.verifyPatientOtp(data); }
-    catch (error: unknown) { if (phone) markPatientRateAttempt(ip,phone,'verify'); throw error; }
+    if (phone && !await this.store.consumePatientOtpAttempt(ip,phone,'verify',false)) throw new HttpException('Too many patient OTP attempts',429);
+    try {
+      const verified = await this.store.verifyPatientOtp(data);
+      if (phone) await this.store.clearPatientOtpAttempt(ip,phone,'verify');
+      return verified;
+    } catch (error: unknown) {
+      if (phone) await this.store.consumePatientOtpAttempt(ip,phone,'verify',true);
+      throw error;
+    }
+  }
+  @Post('patient/auth/refresh') async patientRefresh(@Req() req: Request & { requestId: string }) {
+    const scope = await this.store.authenticatePatient(req.header('Authorization'));
+    return this.store.refreshPatientSession(scope);
   }
   @Post('patient/auth/logout') async patientLogout(@Req() req: Request & { requestId: string }) {
     const scope = await this.store.authenticatePatient(req.header('Authorization'));
@@ -311,6 +412,43 @@ class ClinicController {
   @Post('patient/context') patientContext(@Req() req: PatientRequest,@Body() body: unknown) {
     const data = z.strictObject({ patient_id:z.uuid() }).parse(body);
     return this.store.switchPatientContext(req.patientScope,data.patient_id);
+  }
+  @Get('patient/appointments') patientAppointments(@Req() req: PatientRequest) {
+    return this.store.patientAppointments(req.patientScope);
+  }
+  @Get('patient/prescriptions') patientPrescriptions(@Req() req: PatientRequest) {
+    return this.store.patientPrescriptions(req.patientScope);
+  }
+  @Get('patient/prescriptions/:id/versions/:version/download') async patientDownloadRx(@Req() req: PatientRequest,@Param('id') id: string,@Param('version') version: string,@Res() res: Response) {
+    const docId = z.uuid().parse(id);
+    const ver = z.coerce.number().int().min(1).parse(version);
+    const pdf = await this.store.patientDownloadPrescriptionPdf(req.patientScope,docId,ver);
+    res.setHeader('Content-Type','application/pdf');
+    res.setHeader('Content-Disposition',`attachment; filename="prescription-${docId}-v${ver}.pdf"`);
+    res.send(pdf);
+  }
+  @Get('patient/lab-reports') patientLabReports(@Req() req: PatientRequest) {
+    return this.store.patientLabReports(req.patientScope);
+  }
+  @Get('patient/lab-reports/:id/download') async patientDownloadLab(@Req() req: PatientRequest,@Param('id') id: string,@Res() res: Response) {
+    const orderId = z.uuid().parse(id);
+    const pdf = await this.store.patientDownloadLabReportPdf(req.patientScope,orderId);
+    res.setHeader('Content-Type','application/pdf');
+    res.setHeader('Content-Disposition',`attachment; filename="lab-report-${orderId}.pdf"`);
+    res.send(pdf);
+  }
+  @Get('patient/consents') patientConsents(@Req() req: PatientRequest) {
+    return this.store.patientConsents(req.patientScope);
+  }
+  @Post('patient/consents') patientSaveConsent(@Req() req: PatientRequest,@Body() body: unknown) {
+    const data = z.strictObject({
+      purpose: z.enum(['ABDM_M2','RX_DELIVERY','APPOINTMENT_REMINDER']),
+      channel: z.enum(['ABDM','WHATSAPP']),
+      language: z.enum(['en','hi','mr']),
+      active: z.boolean(),
+      consent_artefact_id: z.string().min(1).max(120).optional(),
+    }).parse(body);
+    return this.store.recordPatientPortalConsent(req.patientScope,data);
   }
   @Post('patient/abha/verify') patientAbha(@Req() req: PatientRequest,@Body() body: unknown) {
     const data = z.strictObject({ abha_number:z.string().regex(/^[0-9]{14}$/) }).parse(body);
@@ -350,19 +488,16 @@ export async function createApp() {
   app.enableCors({ origin: corsOrigins, allowedHeaders:['Content-Type','Authorization','Idempotency-Key','X-Payment-Signature'], exposedHeaders:['X-Total-Count','X-Limit','X-Offset','X-Next-Offset'], methods:['GET','POST','PUT','OPTIONS'] });
   app.useGlobalFilters(new SafeErrors());
   const store = app.get(Store);
-  const attempts = new Map<string,{ count:number; until:number }>();
   app.use(async (req: ScopedRequest,res: Response,next: NextFunction) => {
     req.requestId = randomUUID(); res.setHeader('Cache-Control','no-store'); res.setHeader('X-Content-Type-Options','nosniff');
     if (req.method==='POST' && req.path==='/auth/login') {
-      const ip = req.socket.remoteAddress ?? 'unknown'; const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0,200) : 'invalid'; const now = Date.now();
-      for (const [k,v] of attempts) if (v.until < now) attempts.delete(k);
-      const perAccountKey = `${ip}:account:${email}`;
-      const ipKey = `${ip}:network`;
-      const account = attempts.get(perAccountKey) ?? { count:0,until:now+900000 };
-      const network = attempts.get(ipKey) ?? { count:0,until:now+900000 };
-      account.count++; network.count++;
-      attempts.set(perAccountKey,account); attempts.set(ipKey,network);
-      if (account.count>30 || network.count>500 || attempts.size>10000) { res.status(429).json({message:'Too many sign-in attempts'}); return; }
+      const ip = clientIp(req);
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0,200) : 'invalid';
+      try {
+        if (!await store.consumeLoginAttempt(ip,email)) { res.status(429).json({message:'Too many sign-in attempts'}); return; }
+      } catch {
+        res.status(503).json({message:'Sign-in is temporarily unavailable',requestId:req.requestId}); return;
+      }
       next(); return;
     }
     if (req.method==='GET' && req.path==='/health') { next(); return; }

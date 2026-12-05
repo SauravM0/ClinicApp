@@ -33,12 +33,20 @@ export function QueueView() {
   const [patientId, setPatientId] = useState('');
   const [appointmentId, setAppointmentId] = useState('');
   const [doctorId, setDoctorId] = useState('');
+  const [filterQ, setFilterQ] = useState('');
+  const [filterState, setFilterState] = useState('');
+  const [filterDoctorId, setFilterDoctorId] = useState('');
+  const [reassignDraft, setReassignDraft] = useState<Record<string, string>>({});
 
   const loadVisits = useCallback(
-    async (offset = 0, append = false) => {
+    async (offset = 0, append = false, qVal = filterQ, stateVal = filterState, docVal = filterDoctorId) => {
       if (!token) return;
       let meta: ListPageMetadata | undefined;
-      const items = await apiRequest<Visit[]>(`/visits?limit=100&offset=${offset}`, token, {
+      const params = new URLSearchParams({ limit: '100', offset: String(offset) });
+      if (qVal.trim()) params.set('q', qVal.trim());
+      if (stateVal) params.set('state', stateVal);
+      if (docVal) params.set('doctor_id', docVal);
+      const items = await apiRequest<Visit[]>(`/visits?${params.toString()}`, token, {
         onPage: nextMeta => {
           meta = nextMeta;
         },
@@ -46,7 +54,7 @@ export function QueueView() {
       setVisitsPage(meta);
       setVisits(prev => (append ? appendUniqueById(prev, items) : items));
     },
-    [token],
+    [token, filterQ, filterState, filterDoctorId],
   );
 
   useEffect(() => {
@@ -67,6 +75,32 @@ export function QueueView() {
         setError(e instanceof Error ? e.message : 'Failed to load OPD queue');
       });
   }, [token, loadVisits, setError]);
+
+  useEffect(() => {
+    if (!token) return;
+    const timer = window.setInterval(() => {
+      void loadVisits(0, false).catch(() => undefined);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [token, loadVisits]);
+
+  function handleReassign(visit: Visit) {
+    const nextDoctorId = reassignDraft[visit.id] || visit.doctor_id || doctors[0]?.id || '';
+    if (!nextDoctorId) {
+      setError('Select a doctor to assign.');
+      return;
+    }
+    void run(async () => {
+      const body = { expected_version: visit.version, doctor_id: nextDoctorId };
+      await apiRequest<Visit>(`/visits/${visit.id}/reassign`, token, {
+        body,
+        idempotencyKey: getKey({ action: 'reassign', visitId: visit.id, ...body }),
+      });
+      dropKey({ action: 'reassign', visitId: visit.id, ...body });
+      await loadVisits(0, false);
+      setNotice(`Assigned Token #${visit.token_no} (${visit.patient_name}) to selected doctor.`);
+    });
+  }
 
   function handleCheckIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -199,7 +233,64 @@ export function QueueView() {
       <section className="card bookings">
         <div className="card-title">
           <h2>Today&apos;s visits</h2>
-          <span className="pill">{visitsPage?.total ?? visits.length}</span>
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+            <span className="pill">{visitsPage?.total ?? visits.length}</span>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void loadVisits(0, false)}>
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div className="field-row" style={{ marginBottom: '0.75rem' }}>
+          <label>
+            Search queue
+            <input
+              value={filterQ}
+              onChange={e => setFilterQ(e.target.value)}
+              placeholder="Patient name or UHID"
+              maxLength={80}
+            />
+          </label>
+          <label>
+            State
+            <select
+              value={filterState}
+              onChange={e => {
+                const next = e.target.value;
+                setFilterState(next);
+                void loadVisits(0, false, filterQ, next, filterDoctorId);
+              }}
+            >
+              <option value="">All states</option>
+              <option value="CHECKED_IN">CHECKED_IN</option>
+              <option value="WAITING_DOCTOR">WAITING_DOCTOR</option>
+              <option value="IN_CONSULT">IN_CONSULT</option>
+              <option value="COMPLETED">COMPLETED</option>
+              <option value="NO_SHOW">NO_SHOW</option>
+            </select>
+          </label>
+          <label>
+            Doctor
+            <select
+              value={filterDoctorId}
+              onChange={e => {
+                const next = e.target.value;
+                setFilterDoctorId(next);
+                void loadVisits(0, false, filterQ, filterState, next);
+              }}
+            >
+              <option value="">All doctors</option>
+              {doctors.map(d => (
+                <option key={d.id} value={d.id}>
+                  {d.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void loadVisits(0, false)}>
+              Filter
+            </button>
+          </div>
         </div>
         {visits.length === 0 ? (
           <p className="empty">No visits checked in today.</p>
@@ -209,6 +300,7 @@ export function QueueView() {
               <thead>
                 <tr>
                   <th>Token</th>
+                  <th>Type</th>
                   <th>Patient</th>
                   <th>UHID</th>
                   <th>Doctor</th>
@@ -219,9 +311,13 @@ export function QueueView() {
               <tbody>
                 {visits.map(visit => {
                   const canNoShow = visit.state === 'CHECKED_IN' || visit.state === 'WAITING_DOCTOR';
+                  const canReassign = visit.state !== 'COMPLETED' && visit.state !== 'NO_SHOW';
                   return (
                     <tr key={visit.id}>
                       <td className="reference">#{visit.token_no}</td>
+                      <td>
+                        <span className="pill">{visit.appointment_id ? 'BOOKED' : 'WALK-IN'}</span>
+                      </td>
                       <td>{visit.patient_name}</td>
                       <td className="reference">{visit.uhid}</td>
                       <td>{visit.doctor_name ?? 'Unassigned'}</td>
@@ -229,7 +325,7 @@ export function QueueView() {
                         <span className="pill">{visit.state.replace('_', ' ')}</span>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
                           {visit.state === 'CHECKED_IN' && (
                             <button
                               type="button"
@@ -238,6 +334,31 @@ export function QueueView() {
                             >
                               Send to doctor
                             </button>
+                          )}
+                          {canReassign && doctors.length > 0 && (
+                            <>
+                              <select
+                                aria-label={`Assign doctor for Token #${visit.token_no}`}
+                                value={reassignDraft[visit.id] ?? visit.doctor_id ?? ''}
+                                onChange={e => setReassignDraft(prev => ({ ...prev, [visit.id]: e.target.value }))}
+                                style={{ width: 'auto', minWidth: '140px' }}
+                              >
+                                <option value="">Select doctor…</option>
+                                {doctors.map(d => (
+                                  <option key={d.id} value={d.id}>
+                                    {d.display_name}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="secondary"
+                                disabled={busy || !(reassignDraft[visit.id] ?? visit.doctor_id)}
+                                onClick={() => handleReassign(visit)}
+                              >
+                                {visit.doctor_id ? 'Reassign' : 'Assign'}
+                              </button>
+                            </>
                           )}
                           {canNoShow && (
                             <button

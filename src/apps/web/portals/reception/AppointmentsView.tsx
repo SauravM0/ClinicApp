@@ -28,13 +28,22 @@ export function AppointmentsView() {
   const [doctorId, setDoctorId] = useState('');
   const [start, setStart] = useState('');
   const [duration, setDuration] = useState('15');
+  const [filterDoctorId, setFilterDoctorId] = useState('');
+  const [filterStatus, setFilterStatus] = useState('');
+  const [rescheduleTarget, setRescheduleTarget] = useState<Appointment | null>(null);
+  const [rescheduleStart, setRescheduleStart] = useState('');
+  const [rescheduleDuration, setRescheduleDuration] = useState('15');
+  const [rescheduleDoctorId, setRescheduleDoctorId] = useState('');
 
   const loadAppointments = useCallback(
-    async (offset = 0, append = false) => {
+    async (offset = 0, append = false, fDoc = filterDoctorId, fStatus = filterStatus) => {
       if (!token) return;
       let meta: ListPageMetadata | undefined;
+      const params = new URLSearchParams({ limit: '100', offset: String(offset) });
+      if (fDoc) params.set('doctor_id', fDoc);
+      if (fStatus) params.set('status', fStatus);
       const items = await apiRequest<Appointment[]>(
-        `/appointments?limit=100&offset=${offset}`,
+        `/appointments?${params.toString()}`,
         token,
         {
           onPage: nextMeta => {
@@ -45,7 +54,7 @@ export function AppointmentsView() {
       setAppointmentsPage(meta);
       setAppointments(prev => (append ? appendUniqueById(prev, items) : items));
     },
-    [token],
+    [token, filterDoctorId, filterStatus],
   );
 
   useEffect(() => {
@@ -84,6 +93,45 @@ export function AppointmentsView() {
       dropKey(body);
       await loadAppointments(0, false);
       setNotice('Appointment confirmed.');
+    });
+  }
+
+  function handleReschedule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!rescheduleTarget) return;
+    void run(async () => {
+      const durationMinutes = Number(rescheduleDuration);
+      if (!Number.isInteger(durationMinutes) || durationMinutes <= 0 || durationMinutes > 480) {
+        throw new Error('Duration must be between 1 and 480 minutes.');
+      }
+      const startsAt = toIsoOffset(rescheduleStart);
+      const endsAt = new Date(Date.parse(startsAt) + durationMinutes * 60_000).toISOString();
+      const body = {
+        ...(rescheduleDoctorId ? { doctorId: rescheduleDoctorId } : {}),
+        startsAt,
+        endsAt,
+      };
+      await apiRequest<Appointment>(`/appointments/${rescheduleTarget.id}/reschedule`, token, {
+        body,
+        idempotencyKey: getKey({ id: rescheduleTarget.id, ...body }),
+      });
+      dropKey({ id: rescheduleTarget.id, ...body });
+      setRescheduleTarget(null);
+      await loadAppointments(0, false);
+      setNotice('Appointment rescheduled.');
+    });
+  }
+
+  function handleCancel(appt: Appointment) {
+    void run(async () => {
+      const body = { id: appt.id };
+      await apiRequest<Appointment>(`/appointments/${appt.id}/cancel`, token, {
+        body: {},
+        idempotencyKey: getKey({ action: 'cancel', ...body }),
+      });
+      dropKey({ action: 'cancel', ...body });
+      await loadAppointments(0, false);
+      setNotice(`Cancelled appointment for ${appt.patient_name}.`);
     });
   }
 
@@ -177,6 +225,45 @@ export function AppointmentsView() {
           <h2>Scheduled appointments</h2>
           <span className="pill">{appointmentsPage?.total ?? appointments.length}</span>
         </div>
+        <div className="field-row" style={{ marginBottom: '0.75rem' }}>
+          <label>
+            Filter by doctor
+            <select
+              value={filterDoctorId}
+              onChange={e => {
+                const next = e.target.value;
+                setFilterDoctorId(next);
+                void run(async () => {
+                  await loadAppointments(0, false, next, filterStatus);
+                });
+              }}
+            >
+              <option value="">All doctors</option>
+              {doctors.map(d => (
+                <option key={d.id} value={d.id}>
+                  {d.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Filter by status
+            <select
+              value={filterStatus}
+              onChange={e => {
+                const next = e.target.value;
+                setFilterStatus(next);
+                void run(async () => {
+                  await loadAppointments(0, false, filterDoctorId, next);
+                });
+              }}
+            >
+              <option value="">All statuses</option>
+              <option value="BOOKED">BOOKED</option>
+              <option value="CANCELLED">CANCELLED</option>
+            </select>
+          </label>
+        </div>
         {appointments.length === 0 ? (
           <p className="empty">No appointments scheduled yet.</p>
         ) : (
@@ -189,6 +276,7 @@ export function AppointmentsView() {
                   <th>Start</th>
                   <th>End</th>
                   <th>Status</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -201,11 +289,85 @@ export function AppointmentsView() {
                     <td>
                       <span className="pill">{appt.status}</span>
                     </td>
+                    <td>
+                      {appt.status === 'BOOKED' ? (
+                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setRescheduleTarget(appt);
+                              setRescheduleDoctorId(appt.doctor_id ?? doctorId);
+                              setRescheduleStart('');
+                            }}
+                          >
+                            Reschedule
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => handleCancel(appt)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+        {rescheduleTarget && (
+          <form onSubmit={handleReschedule} style={{ marginTop: '1rem', borderTop: '1px solid #e2e8f0', paddingTop: '1rem' }}>
+            <h3>Reschedule: {rescheduleTarget.patient_name}</h3>
+            <div className="field-row">
+              <label>
+                Doctor
+                <select value={rescheduleDoctorId} onChange={e => setRescheduleDoctorId(e.target.value)} required>
+                  {doctors.map(d => (
+                    <option key={d.id} value={d.id}>
+                      {d.display_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                New start time
+                <input
+                  type="datetime-local"
+                  step="1"
+                  value={rescheduleStart}
+                  onChange={e => setRescheduleStart(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                Duration (minutes)
+                <input
+                  type="number"
+                  min={5}
+                  max={480}
+                  value={rescheduleDuration}
+                  onChange={e => setRescheduleDuration(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <button type="submit" disabled={busy}>
+                Save new slot
+              </button>
+              <button type="button" className="secondary" onClick={() => setRescheduleTarget(null)}>
+                Dismiss
+              </button>
+            </div>
+          </form>
         )}
         <PaginationBar
           page={appointmentsPage}

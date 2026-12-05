@@ -5,10 +5,11 @@ import { useEffect, useState } from 'react';
 import { branchModuleKeys, type BranchModuleKey } from '../../../../packages/contracts/enterprise-modules';
 import { parseGlitchTipDsn } from '../../../../packages/observability/glitchtip';
 import { isUmamiConfigured } from '../../../../packages/observability/umami';
-import { apiRequest } from '../../shared/api';
+import { apiRequest, rupees } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { PortalShell } from '../../shared/PortalShell';
 import { StatusPill } from '../../shared/StatusPill';
+import type { AnalyticsOverview } from '../../shared/types';
 import { ADMIN_DEFAULT_EMAIL, ADMIN_NAV } from './AdminNav';
 
 interface PortalDirectoryEntry {
@@ -40,6 +41,12 @@ const PORTAL_DIRECTORY: readonly PortalDirectoryEntry[] = [
     description: 'Patient registration, appointment booking, walk-in check-in, and token routing.',
   },
   {
+    title: 'Patient Records',
+    href: '/reception/patients',
+    cta: 'Open Patient Records',
+    description: 'Search the branch patient registry, review patient timelines, and support reception workflows.',
+  },
+  {
     title: 'Billing',
     href: '/reception/billing',
     cta: 'Open Billing',
@@ -64,6 +71,7 @@ const PORTAL_DIRECTORY: readonly PortalDirectoryEntry[] = [
 export function AdminHomeView() {
   const { token, context, branchModules, moduleEnabled } = useClinicAuth();
   const [apiHealth, setApiHealth] = useState<'CHECKING' | 'OK' | 'UNREACHABLE'>('CHECKING');
+  const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
 
   useEffect(() => {
     if (!token) return;
@@ -78,6 +86,15 @@ export function AdminHomeView() {
     return () => {
       active = false;
     };
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    apiRequest<AnalyticsOverview>('/analytics/overview', token)
+      .then(data => { if (active) setOverview(data); })
+      .catch(() => { if (active) setOverview(null); });
+    return () => { active = false; };
   }, [token]);
 
   const glitchtipReady = Boolean(parseGlitchTipDsn(process.env.NEXT_PUBLIC_GLITCHTIP_DSN));
@@ -104,6 +121,44 @@ export function AdminHomeView() {
       nav={ADMIN_NAV}
       defaultEmail={ADMIN_DEFAULT_EMAIL}
     >
+      <section className="card">
+        <div className="card-title">
+          <h2>Owner’s branch snapshot</h2>
+          <Link className="btn-link" href="/admin/overview">Open full department overview</Link>
+        </div>
+        <p className="muted">
+          A branch scoped view of today’s clinic activity and the work that may need your attention.
+        </p>
+        {!overview ? (
+          <p className="empty">Branch operations summary is unavailable right now.</p>
+        ) : (
+          <>
+            <div className="stats">
+              <div><strong>{overview.patients_waiting ?? 0}</strong><span>Patients waiting</span></div>
+              <div><strong>{overview.active_admissions ?? 0}</strong><span>Active admissions</span></div>
+              <div><strong>{overview.beds_available ?? 0}</strong><span>Beds available</span></div>
+              <div><strong>{overview.open_critical_lab_alerts ?? 0}</strong><span>Open critical lab alerts</span></div>
+            </div>
+            <div className="stats">
+              <div><strong>{overview.overdue_lab_orders ?? 0}</strong><span>Overdue lab orders</span></div>
+              <div><strong>{overview.active_staff ?? 0}</strong><span>Active staff</span></div>
+              <div><strong>{rupees(overview.outstanding_paise ?? Math.max(0, overview.billed_paise - overview.collected_paise))}</strong><span>Outstanding receivables</span></div>
+              <div><strong>{rupees(overview.collected_paise)}</strong><span>Collected to date</span></div>
+            </div>
+            <div className="forms-grid">
+              <Link className="btn-link" href="/reception/queue">Review OPD queue</Link>
+              <Link className="btn-link" href="/lab/alerts">Review critical lab alerts</Link>
+              <Link className="btn-link" href="/lab/orders">Review lab turnaround</Link>
+              <Link className="btn-link" href="/reception/ipd">Review beds and admissions</Link>
+              <Link className="btn-link" href="/reception/billing">Review billing and collections</Link>
+            </div>
+            <p className="muted">
+              Admins can open each department workspace to help with its operations. Clinical entries and professional verification remain attributable to the responsible clinician.
+            </p>
+          </>
+        )}
+      </section>
+
       <div className="forms-grid">
         <section className="card">
           <div className="card-title">

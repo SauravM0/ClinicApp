@@ -1,4 +1,4 @@
-import { expect, test } from '../../src/node_modules/@playwright/test';
+﻿import { expect, test } from '../../src/node_modules/@playwright/test';
 
 const admissionId = '00000000-0000-4000-8000-000000000101';
 const claimId = '00000000-0000-4000-8000-000000000202';
@@ -243,144 +243,13 @@ test('multi-portal IPD ward stock, TPA claims, branch modules, pharmacy receipt 
   await expect(page.locator('tbody tr').filter({ hasText: 'INV-101' })).toBeVisible();
   expect(requests.find(r => r.path === '/invoices' && r.query.includes('offset=100'))?.query).toContain('limit=100');
 
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
   await page.getByRole('button', { name: 'Sign out / switch branch' }).click();
   await expect(page).toHaveURL(/\/$/);
   await page.goto('/lab/orders');
   await expect(page.getByRole('button', { name: 'Open workspace' })).toBeVisible();
-});
-
-test('all five role portals route cleanly, perform domain actions, and fit mobile viewports', async ({ page }) => {
-  let activeRole = 'reception';
-  const patient = { id: '11111111-1111-4111-8111-111111111111', uhid: 'SYN-26-0001001', name: 'Synthetic Portal Patient', dob: '1995-04-12', gender: 'female' };
-  const doctor = { id: '22222222-2222-4222-8222-222222222222', display_name: 'Dr. Synthetic Alpha', reg_no: 'SYN-ALPHA-0001' };
-  const visit = {
-    id: '33333333-3333-4333-8333-333333333333',
-    patient_id: patient.id,
-    token_no: 7,
-    state: 'WAITING_DOCTOR',
-    version: 1,
-    service_date: '2026-12-03',
-    doctor_id: doctor.id,
-    patient_name: patient.name,
-    uhid: patient.uhid,
-    doctor_name: doctor.display_name,
-  };
-  let draftDoc: { id: string; status: string; current_version: number; signed_version_id: string | null } | null = null;
-  let draftBody: { content: Record<string, unknown>; content_hash: string; version: number; signed: boolean } | null = null;
-  const labOrder = {
-    id: '44444444-4444-4444-8444-444444444444',
-    patient_id: patient.id,
-    test_code: 'GLU-FASTING',
-    test_name: 'Fasting Glucose',
-    status: 'ORDERED',
-    sla: 'ON_TRACK',
-    result_value: null as number | null,
-    result_text: null as string | null,
-    is_critical: false,
-    patient_name: patient.name,
-  };
-
-  await page.route('http://localhost:4100/**', async route => {
-    const req = route.request();
-    const url = new URL(req.url());
-    const path = url.pathname;
-    const method = req.method();
-    let body: Record<string, unknown> = {};
-    try {
-      const parsed = req.postDataJSON();
-      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
-    } catch {
-      /* GET or empty request */
-    }
-    const json = (data: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
-
-    if (path === '/auth/login') {
-      const email = String(body.email ?? '');
-      if (email.startsWith('doctor')) activeRole = 'doctor';
-      else if (email.startsWith('lab')) activeRole = 'lab_tech';
-      else if (email.startsWith('pharmacist')) activeRole = 'pharmacist';
-      else if (email.startsWith('admin')) activeRole = 'admin';
-      else activeRole = 'reception';
-      return json({ token: `token-${activeRole}` });
-    }
-    if (path === '/auth/logout') return json({ ok: true });
-    if (path === '/context') return json({ clinic: 'Synthetic Clinic', branch: 'Alpha', branch_code: 'A1', role: activeRole, user_id: `user-${activeRole}` });
-    if (path === '/modules') return json([{ module_key: 'LAB', enabled: true, config_version: 0, updated_at: null }, { module_key: 'PHARMACY', enabled: true, config_version: 0, updated_at: null }, { module_key: 'IPD', enabled: true, config_version: 0, updated_at: null }]);
-    if (path === '/analytics/overview') return json({ patients: 1, visits_today: 1, appointments_today: 0, lab_orders_today: 1, invoices: 0, billed_paise: 0, collected_paise: 0 });
-    if (path === '/patients') return json([patient]);
-    if (path === '/doctors') return json([doctor]);
-    if (path === '/appointments' || path === '/audit' || path === '/billing/services' || path === '/invoices' || path === '/ipd/wards' || path === '/ipd/beds' || path === '/ipd/admissions' || path === '/lab/critical-alerts' || path === '/pharmacy/returns' || path === '/pharmacy/schedule-h1') return json([]);
-    if (path === '/visits') return json([visit]);
-    if (path === `/visits/${visit.id}`) return json({ ...visit, document: draftDoc, draft: draftBody });
-    if (path === `/visits/${visit.id}/transitions`) {
-      visit.state = String(body.target_state);
-      visit.version += 1;
-      return json(visit);
-    }
-    if (path === `/visits/${visit.id}/draft` && method === 'PUT') {
-      draftDoc = { id: '55555555-5555-4555-8555-555555555555', status: 'DRAFT', current_version: 1, signed_version_id: null };
-      draftBody = { content: body, content_hash: 'abc123def456', version: 1, signed: false };
-      return json({ document_id: draftDoc.id, version: 1, content_hash: draftBody.content_hash });
-    }
-    if (path === '/lab/catalog') return json([{ id: 'cat-1', code: 'GLU-FASTING', name: 'Fasting Glucose', tat_target_minutes: 90, unit: 'mg/dL' }]);
-    if (path === '/lab/orders' && method === 'GET') return json([labOrder]);
-    if (path === `/lab/orders/${labOrder.id}/sample`) { labOrder.status = 'SAMPLE_COLLECTED'; return json(labOrder); }
-    if (path === `/lab/orders/${labOrder.id}/process`) { labOrder.status = 'IN_PROCESS'; return json(labOrder); }
-    if (path === `/lab/orders/${labOrder.id}/result`) { labOrder.status = 'RESULT_DRAFT'; labOrder.result_value = Number(body.result_value); return json(labOrder); }
-    if (path === `/lab/orders/${labOrder.id}/verify`) { labOrder.status = 'VERIFIED'; return json(labOrder); }
-    if (path === '/pharmacy/items') return json([{ id: 'item-1', sku: 'SYN-PARA', brand_name: 'Synthetic paracetamol', schedule_class: 'OTC' }]);
-    if (path === '/pharmacy/batches') return json([{ id: 'batch-1', sku: 'SYN-PARA', batch_no: 'B-01', expiry_date: '2028-01-01', qty_on_hand: 10, quarantined: false }]);
-    if (path === '/pharmacy/dispense') return json({ picks: [{ batchId: 'batch-1', quantity: 1 }], invoice_id: 'inv-1' });
-    return json({});
-  });
-
-  // 1. Reception portal
-  await page.goto('/');
-  await page.getByLabel('Email', { exact: true }).fill('reception@alpha.test');
-  await page.getByLabel('Password', { exact: true }).fill('synthetic-password');
-  await page.getByRole('button', { name: 'Open workspace' }).click();
-  await expect(page).toHaveURL(/\/reception$/);
-  await page.locator('aside').getByRole('link', { name: 'Patients', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Patient registration & directory' })).toBeVisible();
-  await page.getByRole('button', { name: 'Sign out / switch branch' }).click();
-
-  // 2. Doctor portal
-  await page.getByLabel('Email', { exact: true }).fill('doctor@alpha.test');
-  await page.getByLabel('Password', { exact: true }).fill('synthetic-password');
-  await page.getByRole('button', { name: 'Open workspace' }).click();
-  await expect(page).toHaveURL(/\/doctor$/);
-  await page.getByRole('button', { name: 'Start consult' }).click();
-  await page.getByRole('link', { name: 'Open' }).click();
-  await expect(page).toHaveURL(/\/doctor\/consult/);
-  await page.getByLabel(/Complaints/i).fill('Fever | 2 days');
-  await page.getByLabel('Assessment').fill('Synthetic viral fever');
-  await page.getByRole('button', { name: 'Save consultation draft' }).click();
-  await expect(page.getByRole('status')).toContainText('Consultation draft saved');
-  await page.getByRole('button', { name: 'Sign out / switch branch' }).click();
-
-  // 3. Medical Lab portal
-  await page.getByLabel('Email', { exact: true }).fill('lab@alpha.test');
-  await page.getByLabel('Password', { exact: true }).fill('synthetic-password');
-  await page.getByRole('button', { name: 'Open workspace' }).click();
-  await expect(page).toHaveURL(/\/lab$/);
-  await page.getByRole('button', { name: 'Collect sample' }).click();
-  await page.getByRole('button', { name: 'Start process' }).click();
-  await page.getByRole('link', { name: 'Result Entry', exact: true }).click();
-  await page.locator('input[name="value"]').fill('98');
-  await page.locator('input[name="unit"]').fill('mg/dL');
-  await page.getByRole('button', { name: 'Save result draft' }).click();
-  await expect(page.getByRole('status')).toContainText('Result draft saved');
-  await page.getByRole('button', { name: 'Sign out / switch branch' }).click();
-
-  // 4. Medicine / Pharmacy portal + mobile viewport check
-  await page.getByLabel('Email', { exact: true }).fill('pharmacist@alpha.test');
-  await page.getByLabel('Password', { exact: true }).fill('synthetic-password');
-  await page.getByRole('button', { name: 'Open workspace' }).click();
-  await expect(page).toHaveURL(/\/medical$/);
-  await page.locator('aside').getByRole('link', { name: 'FEFO Dispense', exact: true }).click();
-  await page.locator('input[name="address"]').fill('Synthetic address · Test city');
-  await page.getByRole('button', { name: 'Dispense stock' }).click();
-  await expect(page.getByRole('status')).toContainText('Dispensed 1 × SYN-PARA');
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });

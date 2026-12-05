@@ -29,6 +29,11 @@ export interface ApiRequestOptions {
   onPage?: (meta: ListPageMetadata) => void;
 }
 
+let onUnauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
 export async function apiRequest<T>(path: string, token: string, opts: ApiRequestOptions = {}): Promise<T> {
   const verb = opts.method ?? (opts.body === undefined ? 'GET' : 'POST');
   const response = await fetch(API_BASE + path, {
@@ -54,6 +59,9 @@ export async function apiRequest<T>(path: string, token: string, opts: ApiReques
     data = { message: text.slice(0, 200) || `Request failed (${response.status})` };
   }
   if (!response.ok) {
+    if (response.status === 401 && token && !path.startsWith('/auth/')) {
+      onUnauthorizedHandler?.();
+    }
     const message = (data as { message?: string })?.message ?? `Request failed (${response.status})`;
     if (response.status >= 500) {
       void reportErrorToGlitchTip(

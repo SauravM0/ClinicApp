@@ -135,7 +135,7 @@ header .eyebrow { margin-bottom: 0.5rem; }
 .stats strong { font-size: 2rem; font-weight: 500; }
 .stats span { font-size: 0.85rem; color: #4d6865; }
 .forms-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.4rem; }
-.card { padding: 1.6rem; background: var(--color-bg-surface); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-card); box-shadow: 0 3px 10px #16382e04; }
+.card { min-width: 0; padding: 1.6rem; background: var(--color-bg-surface); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-card); box-shadow: 0 3px 10px #16382e04; }
 .card-title { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
 .card-title h2 { margin: 0; }
 .card-title + .muted { margin-top: 0.7rem; margin-bottom: 1.5rem; }
@@ -148,7 +148,7 @@ header .eyebrow { margin-bottom: 0.5rem; }
 .checkbox input { width: 17px; min-height: 17px; margin: 0; }
 .bookings { margin-top: 1.5rem; }
 .empty { padding: 2rem 0; color: #73858a; font-size: 0.95rem; }
-.table-wrap { overflow-x: auto; }
+.table-wrap { max-width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem; }
 th { font-weight: 500; color: #60777c; background: var(--color-bg-table-head); font-size: 0.8rem; }
 th, td { padding: 0.85rem; border-bottom: 1px solid #e6eded; }

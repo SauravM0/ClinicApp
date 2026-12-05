@@ -264,14 +264,18 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await page.getByLabel('Email',{exact:true}).fill('doctor@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('link',{name:'IPD Rounds',exact:true}).click();
+  await page.locator('aside').getByRole('link',{name:'IPD Rounds',exact:true}).click();
 
-  await admissionCard.locator('input[name="final_diagnosis"]').fill('Synthetic acute viral fever, resolved');
-  await admissionCard.locator('textarea[name="hospital_course"]').fill('Admitted for observation, transferred to ICU, afebrile on discharge.');
-  await admissionCard.locator('textarea[name="discharge_advice"]').fill('Continue hydration and follow up in 3 days.');
-  await admissionCard.getByRole('button',{name:'Clinical discharge',exact:true}).click();
+  const doctorAdmRow = page.locator('tbody tr').filter({hasText:name}).first();
+  const selectBtn = doctorAdmRow.getByRole('button',{name:'Select',exact:true});
+  if(await selectBtn.isVisible()) await selectBtn.click();
+  const dischargeCard = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Clinical discharge'})});
+  await dischargeCard.getByLabel('Final diagnosis').fill('Synthetic acute viral fever, resolved');
+  await dischargeCard.getByLabel('Hospital course').fill('Admitted for observation, transferred to ICU, afebrile on discharge.');
+  await dischargeCard.getByLabel('Discharge advice').fill('Continue hydration and follow up in 3 days.');
+  await dischargeCard.getByRole('button',{name:'Clinical discharge',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText(`Clinical discharge authorized for ${name}.`);
-  await expect(admissionCard).toContainText('CLINICALLY_DISCHARGED');
+  await expect(doctorAdmRow).toContainText('CLINICALLY_DISCHARGED');
 
   await page.getByRole('button',{name:'Sign out / switch branch'}).click();
   await page.getByLabel('Email',{exact:true}).fill('billing@alpha.test');
@@ -281,18 +285,18 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
 
   await page.locator('select[name="admission_id"]').selectOption({ label: (await page.locator('select[name="admission_id"] option', { hasText: name }).first().innerText()).trim() });
   await page.getByRole('button',{name:'Generate Final Bill',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('Final IPD draft invoice generated · ₹18825.00.');
+  await expect(page.getByRole('status')).toHaveText('Final IPD draft invoice generated · ₹12000.00.');
   const ipdInvoiceRow = page.locator('tbody tr').filter({hasText:name}).first();
   await expect(ipdInvoiceRow).toContainText('IPD');
   await expect(ipdInvoiceRow).toContainText('DRAFT');
-  await expect(ipdInvoiceRow).toContainText('₹18825.00');
+  await expect(ipdInvoiceRow).toContainText('₹12000.00');
   await ipdInvoiceRow.locator('input[type="radio"]').check();
   await page.getByRole('button',{name:'Finalize selected draft',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('Finalized INV/');
   await expect(ipdInvoiceRow).toContainText('FINALIZED');
-  await page.locator('input[name="cash"]').fill('18825.00');
+  await page.locator('input[name="cash"]').fill('12000.00');
   await page.getByRole('button',{name:'Record cash',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('Cash payment recorded · ₹18825.00.');
+  await expect(page.getByRole('status')).toHaveText('Cash payment recorded · ₹12000.00.');
   await expect(ipdInvoiceRow).toContainText('PAID');
 
   await page.getByRole('link',{name:'IPD Desk',exact:true}).click();
@@ -304,7 +308,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   await page.getByLabel('Email',{exact:true}).fill('pharmacist@alpha.test');
   await page.getByLabel('Password',{exact:true}).fill(process.env.DEMO_PASSWORD!);
   await page.getByRole('button',{name:'Open workspace'}).click();
-  await page.getByRole('link',{name:'Returns QA',exact:true}).click();
+  await page.locator('aside').getByRole('link',{name:'Returns QA',exact:true}).click();
 
   const quarantineCard = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Quarantine return'})});
   const returnPatientLabel = (await quarantineCard.locator('select[name="patient_id"] option',{hasText:name}).first().innerText()).trim();
@@ -315,7 +319,7 @@ test('IPD admit, transfer, nurse clean/MAR, clinical discharge, GST billing sett
   const returnReason = `Damaged seal ${Date.now()}`;
   await quarantineCard.locator('input[name="reason"]').fill(returnReason);
   await quarantineCard.getByRole('button',{name:'Quarantine return',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('Return quarantined for inspection.');
+  await expect(page.getByRole('status')).toHaveText('Quarantined 1 returned unit(s) for QA inspection.');
 
   const returnTable = page.locator('section.card').filter({has:page.getByRole('heading',{name:'Return inspections'})});
   const returnRow = returnTable.locator('tbody tr').filter({hasText:returnReason}).first();

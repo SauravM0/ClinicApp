@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { apiRequest } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { PortalShell } from '../../shared/PortalShell';
+import { StatusPill } from '../../shared/StatusPill';
 import type { LabOrder } from '../../shared/types';
 import { usePortalAction } from '../../shared/useAction';
 import { formatLabResult, LAB_DEFAULT_EMAIL, LAB_NAV } from './LabNav';
@@ -27,7 +28,12 @@ export function ResultsView() {
       const active = rows.filter(
         o => !['ORDERED', 'VERIFIED', 'CANCELLED'].includes(o.status),
       );
-      setOrderId(prev => (active.some(o => o.id === prev) ? prev : active[0]?.id ?? ''));
+      setOrderId(prev => {
+        const nextId = active.some(o => o.id === prev) ? prev : active[0]?.id ?? '';
+        const selected = active.find(o => o.id === nextId);
+        if (selected?.unit) setUnit(u => u || selected.unit || '');
+        return nextId;
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to load lab orders');
     } finally {
@@ -42,6 +48,8 @@ export function ResultsView() {
   const activeOrders = orders.filter(
     o => !['ORDERED', 'VERIFIED', 'CANCELLED'].includes(o.status),
   );
+
+  const selectedOrder = activeOrders.find(o => o.id === orderId);
 
   const recentDrafts = orders.filter(
     o => o.status === 'RESULT_DRAFT' || o.result_value !== null || o.result_text !== null,
@@ -116,7 +124,12 @@ export function ResultsView() {
               <select
                 name="order"
                 value={orderId}
-                onChange={e => setOrderId(e.target.value)}
+                onChange={e => {
+                  const nextId = e.target.value;
+                  setOrderId(nextId);
+                  const found = activeOrders.find(o => o.id === nextId);
+                  if (found?.unit) setUnit(found.unit);
+                }}
                 required
                 disabled={loading || activeOrders.length === 0}
               >
@@ -131,6 +144,11 @@ export function ResultsView() {
                 )}
               </select>
             </label>
+            {selectedOrder?.ref_range_text && (
+              <p className="muted" style={{ marginTop: 0 }}>
+                Reference range: <strong>{selectedOrder.ref_range_text} {selectedOrder.unit ?? ''}</strong>
+              </p>
+            )}
             <div className="field-row">
               <label>
                 Numeric value <span>(optional)</span>
@@ -205,11 +223,12 @@ export function ResultsView() {
                         <span className="reference">{order.test_code}</span>
                       </td>
                       <td>
-                        <span className="pill">{order.status}</span>
+                        <StatusPill value={order.status} />
                       </td>
                       <td>
                         {formatLabResult(order)}{' '}
-                        {order.is_critical && <span className="pill">CRITICAL</span>}
+                        {order.range_flag && <StatusPill value={order.range_flag} />}
+                        {order.is_critical && !order.range_flag?.startsWith('CRITICAL') && <StatusPill value="CRITICAL" />}
                       </td>
                     </tr>
                   ))}

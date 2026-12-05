@@ -2,11 +2,11 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { BranchModuleKey } from '../../../packages/contracts/enterprise-modules';
 import { useClinicAuth } from './auth';
 import { LoginScreen } from './LoginScreen';
-import type { PortalId } from './role-routes';
+import { canAccessPortal, landingRouteForRole, type PortalId } from './role-routes';
 
 export interface PortalNavItem {
   href: string;
@@ -40,11 +40,12 @@ export function PortalShell({
   const pathname = usePathname();
   const router = useRouter();
   const { token, context, ready, busy, logout, moduleEnabled } = useClinicAuth();
+  const [signingOut, setSigningOut] = useState(false);
 
-  if (!ready) {
+  if (!ready || signingOut) {
     return (
       <main id="main-workspace" className="workspace">
-        <p className="muted">Loading clinic workspace…</p>
+        <p className="muted">{signingOut ? 'Signing out…' : 'Loading clinic workspace…'}</p>
       </main>
     );
   }
@@ -53,11 +54,35 @@ export function PortalShell({
     return <LoginScreen defaultEmail={defaultEmail} />;
   }
 
+  if (!canAccessPortal(context.role, portal)) {
+    const allowedHome = landingRouteForRole(context.role);
+    return (
+      <main id="main-workspace" className="workspace">
+        <section className="card">
+          <p className="eyebrow">ACCESS RESTRICTED</p>
+          <h1>Portal unavailable for {context.role}</h1>
+          <p className="muted">
+            Your signed-in role ({context.role} at {context.branch_code}) does not have access to the {portal} portal.
+          </p>
+          <div style={{ display: 'flex', gap: '12px', marginTop: '12px' }}>
+            <button type="button" onClick={() => router.replace(allowedHome)}>
+              Go to my portal
+            </button>
+            <button type="button" className="secondary" onClick={() => void handleLogout()} disabled={busy}>
+              Sign out / switch account
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   const visibleNav = nav.filter(item => !item.module || moduleEnabled(item.module));
 
   async function handleLogout() {
+    setSigningOut(true);
     await logout();
-    router.push('/');
+    router.replace('/');
   }
 
   return (

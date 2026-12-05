@@ -14,6 +14,7 @@ export function AuditView() {
   const { token } = useClinicAuth();
   const { busy, error, notice, setNotice, run } = usePortalAction();
   const [events, setEvents] = useState<Audit[]>([]);
+  const [secEvents, setSecEvents] = useState<{ id: string; occurred_at: string; event_type: string; actor_role: string | null; target_email: string | null; client_ip: string | null }[]>([]);
   const [page, setPage] = useState<ListPageMetadata>();
 
   const loadAudit = useCallback(
@@ -21,12 +22,18 @@ export function AuditView() {
       if (!token) return;
       await run(async () => {
         let nextPage: ListPageMetadata | undefined;
-        const rows = await apiRequest<Audit[]>(`/audit?limit=100&offset=${offset}`, token, {
-          onPage: meta => {
-            nextPage = meta;
-          },
-        });
+        const [rows, secRows] = await Promise.all([
+          apiRequest<Audit[]>(`/audit?limit=100&offset=${offset}`, token, {
+            onPage: meta => {
+              nextPage = meta;
+            },
+          }),
+          offset === 0
+            ? apiRequest<{ id: string; occurred_at: string; event_type: string; actor_role: string | null; target_email: string | null; client_ip: string | null }[]>('/admin/security-audit?limit=50&offset=0', token).catch(() => [])
+            : Promise.resolve(null),
+        ]);
         setItemsSafely(rows, append, nextPage);
+        if (secRows) setSecEvents(secRows);
         if (announce) setNotice('Activity log refreshed.');
       });
     },
@@ -112,6 +119,41 @@ export function AuditView() {
             }}
           />
         </div>
+      </section>
+
+      <section className="card bookings">
+        <div className="card-title">
+          <h2>Security &amp; authentication audit</h2>
+          <span className="pill">{secEvents.length}</span>
+        </div>
+        {secEvents.length === 0 ? (
+          <p className="empty">No security events recorded yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Occurred at</th>
+                  <th>Event</th>
+                  <th>Role</th>
+                  <th>Target Email</th>
+                  <th>Client IP</th>
+                </tr>
+              </thead>
+              <tbody>
+                {secEvents.map(ev => (
+                  <tr key={ev.id}>
+                    <td>{new Date(ev.occurred_at).toLocaleString()}</td>
+                    <td><span className="pill">{ev.event_type}</span></td>
+                    <td>{ev.actor_role ?? '—'}</td>
+                    <td className="reference">{ev.target_email ?? '—'}</td>
+                    <td className="reference">{ev.client_ip ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </PortalShell>
   );

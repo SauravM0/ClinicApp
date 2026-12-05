@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { apiRequest } from '../../shared/api';
+import { apiRequest, downloadApiBlob } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { appendUniqueById, type ListPageMetadata } from '../../shared/list-pagination';
 import { PaginationBar } from '../../shared/PaginationBar';
@@ -23,6 +23,8 @@ export function TatBoardView() {
   const [orders, setOrders] = useState<LabOrder[]>([]);
   const [page, setPage] = useState<ListPageMetadata>();
   const [loading, setLoading] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [searchFilter, setSearchFilter] = useState('');
 
   const loadOrders = useCallback(async () => {
     if (!token) return;
@@ -89,12 +91,32 @@ export function TatBoardView() {
     });
   }
 
+  const filteredOrders = orders.filter(order => {
+    if (statusFilter && order.status !== statusFilter) return false;
+    if (searchFilter.trim()) {
+      const q = searchFilter.trim().toLowerCase();
+      return (
+        order.patient_name.toLowerCase().includes(q) ||
+        order.test_name.toLowerCase().includes(q) ||
+        order.test_code.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
   const pendingCount = orders.filter(
     o => o.status !== 'VERIFIED' && o.status !== 'CANCELLED',
   ).length;
   const slaAlertCount = orders.filter(
     o => o.sla === 'WARNING' || o.sla === 'BREACHED',
   ).length;
+
+  function handleDownloadReport(order: LabOrder) {
+    void run(async () => {
+      await downloadApiBlob(`/lab/orders/${order.id}/report`, token, `lab-report-${order.id}.pdf`);
+      setNotice(`Downloaded PDF lab report for ${order.patient_name}.`);
+    });
+  }
 
   return (
     <PortalShell
@@ -138,7 +160,29 @@ export function TatBoardView() {
           Track sample collection, processing, draft entry, and doctor verification across all active lab orders.
         </p>
 
-        {orders.length === 0 ? (
+        <div className="field-row" style={{ marginBottom: '0.75rem' }}>
+          <label>
+            Search orders
+            <input
+              value={searchFilter}
+              onChange={e => setSearchFilter(e.target.value)}
+              placeholder="Patient, test name, or code"
+            />
+          </label>
+          <label>
+            Status
+            <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+              <option value="">All statuses</option>
+              <option value="ORDERED">ORDERED</option>
+              <option value="SAMPLE_COLLECTED">SAMPLE_COLLECTED</option>
+              <option value="IN_PROCESS">IN_PROCESS</option>
+              <option value="RESULT_DRAFT">RESULT_DRAFT</option>
+              <option value="VERIFIED">VERIFIED</option>
+            </select>
+          </label>
+        </div>
+
+        {filteredOrders.length === 0 ? (
           <p className="empty">{loading ? 'Loading lab orders…' : 'No lab orders found.'}</p>
         ) : (
           <div className="table-wrap">
@@ -149,17 +193,18 @@ export function TatBoardView() {
                   <th>Test</th>
                   <th>State</th>
                   <th>SLA</th>
-                  <th>Result</th>
+                  <th>Result / Range</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.map(order => (
+                {filteredOrders.map(order => (
                   <tr key={order.id}>
                     <td>{order.patient_name}</td>
                     <td>
                       {order.test_name}{' '}
                       <span className="reference">{order.test_code}</span>
+                      {order.sample_barcode && <div className="muted">Barcode: {order.sample_barcode}</div>}
                     </td>
                     <td>
                       <StatusPill value={order.status} />
@@ -169,44 +214,55 @@ export function TatBoardView() {
                     </td>
                     <td>
                       {formatLabResult(order)}{' '}
-                      {order.is_critical && <StatusPill value="CRITICAL" />}
+                      {order.range_flag && <StatusPill value={order.range_flag} />}{' '}
+                      {order.is_critical && !order.range_flag?.startsWith('CRITICAL') && <StatusPill value="CRITICAL" />}
+                      {order.ref_range_text && <div className="muted">Ref: {order.ref_range_text} {order.unit ?? ''}</div>}
                     </td>
                     <td>
-                      {order.status === 'ORDERED' && (
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy}
-                          onClick={() => handleCollectSample(order.id)}
-                        >
-                          Collect sample
-                        </button>
-                      )}
-                      {order.status === 'SAMPLE_COLLECTED' && (
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy}
-                          onClick={() => handleStartProcess(order.id)}
-                        >
-                          Start process
-                        </button>
-                      )}
-                      {order.status === 'RESULT_DRAFT' && context?.role === 'doctor' && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleVerifyResult(order.id)}
-                        >
-                          Verify result
-                        </button>
-                      )}
-                      {order.status === 'RESULT_DRAFT' && context?.role !== 'doctor' && (
-                        <span className="muted">Doctor sign-off required</span>
-                      )}
-                      {order.status !== 'ORDERED' &&
-                        order.status !== 'SAMPLE_COLLECTED' &&
-                        order.status !== 'RESULT_DRAFT' && <span>—</span>}
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                        {order.status === 'ORDERED' && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => handleCollectSample(order.id)}
+                          >
+                            Collect sample
+                          </button>
+                        )}
+                        {order.status === 'SAMPLE_COLLECTED' && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => handleStartProcess(order.id)}
+                          >
+                            Start process
+                          </button>
+                        )}
+                        {order.status === 'RESULT_DRAFT' && context?.role === 'doctor' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleVerifyResult(order.id)}
+                          >
+                            Verify result
+                          </button>
+                        )}
+                        {(order.status === 'RESULT_DRAFT' || order.status === 'VERIFIED') && (
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => handleDownloadReport(order)}
+                          >
+                            Download PDF
+                          </button>
+                        )}
+                        {order.status === 'RESULT_DRAFT' && context?.role !== 'doctor' && (
+                          <span className="muted">Doctor sign-off required</span>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

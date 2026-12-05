@@ -15,10 +15,13 @@ const OK_STATES = new Set([
   'ON_TRACK',
   'OK',
   'CONFIGURED',
+  'NORMAL',
 ]);
 
 const WARN_STATES = new Set([
   'WARNING',
+  'LOW',
+  'HIGH',
   'IN_CONSULT',
   'WAITING_DOCTOR',
   'CLEANING',
@@ -37,6 +40,8 @@ const WARN_STATES = new Set([
 
 const DANGER_STATES = new Set([
   'CRITICAL',
+  'CRITICAL_LOW',
+  'CRITICAL_HIGH',
   'BREACHED',
   'QUARANTINED',
   'DISABLED',

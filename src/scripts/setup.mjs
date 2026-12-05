@@ -38,7 +38,7 @@ try {
   }
   if (test) {
     if ((await db.query('SELECT current_database() AS name')).rows[0].name !== 'clinic_test') throw new Error('Refusing fixture reset outside clinic_test');
-    await db.query('TRUNCATE branch_module_config,tpa_claim_ledger,doctor_payout,withholding_rule,package_component,ipd_advance,ward_indent_line,ward_indent,nursing_mar,admission_bed_stay,admission,bed,ward,lab_critical_alert,lab_result,lab_order,lab_test_catalog,dispense_line,dispense,stock_ledger,return_quarantine,pharmacy_batch,pharmacy_item,webhook_inbox,refund,credit_note,payment_allocation,payment,invoice_line,invoice,document_sequence,service_catalog,tax_rule,clinical_document_addendum,clinical_document_version,clinical_document,visit,outbox_event,abdm_care_context,abha_verification,consent_event,patient_guardian_link,patient_session,patient_otp_challenge,idempotency_result,audit_event,appointment,patient,staff_session,membership,staff_user,tenant_key,branch,tenant CASCADE');
+    await db.query('TRUNCATE clinic_config,security_audit_event,login_rate_limit,branch_module_config,tpa_claim_ledger,doctor_payout,withholding_rule,package_component,ipd_advance,ward_indent_line,ward_indent,nursing_mar,admission_bed_stay,admission,bed,ward,lab_critical_alert,lab_result,lab_order,lab_test_catalog,dispense_line,dispense,stock_ledger,return_quarantine,pharmacy_batch,pharmacy_item,webhook_inbox,refund,credit_note,payment_allocation,payment,invoice_line,invoice,document_sequence,service_catalog,tax_rule,clinical_document_addendum,clinical_document_version,clinical_document,visit,outbox_event,abdm_care_context,abha_verification,consent_event,patient_guardian_link,patient_session,patient_otp_challenge,idempotency_result,audit_event,appointment,patient,staff_session,membership,staff_user,tenant_key,branch,tenant CASCADE');
   }
   const tenants = [['10000000-0000-4000-8000-000000000001','Alpha Clinic','ALPHA'],['20000000-0000-4000-8000-000000000001','Beta Clinic','BETA']];
   for (const t of tenants) await db.query('INSERT INTO tenant(id,name,code) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING', t);
@@ -75,9 +75,7 @@ try {
     const encryptedDek = sealV1(masterKey, t[0], dek);
     const encryptedFideliusKey = sealV2(dek, phiAad(t[0], 'tenant_key', '1', 'fidelius_private_key', 1), Buffer.from(fidelius.privateKey, 'utf8'), 1);
     await db.query(`INSERT INTO tenant_key(tenant_id,key_version,encrypted_dek,kek_version,fidelius_private_key,fidelius_private_key_encrypted,fidelius_public_key,fidelius_nonce,active)
-      VALUES($1,1,$2,1,NULL,$3,$4,$5,true) ON CONFLICT(tenant_id,key_version) DO UPDATE SET encrypted_dek=EXCLUDED.encrypted_dek,
-      kek_version=EXCLUDED.kek_version,fidelius_private_key=NULL,fidelius_private_key_encrypted=EXCLUDED.fidelius_private_key_encrypted,
-      fidelius_public_key=EXCLUDED.fidelius_public_key,fidelius_nonce=EXCLUDED.fidelius_nonce,active=true`,
+      VALUES($1,1,$2,1,NULL,$3,$4,$5,true) ON CONFLICT(tenant_id,key_version) DO NOTHING`,
       [t[0],encryptedDek,encryptedFideliusKey,fidelius.publicKey,fidelius.nonce]);
   }
   const staff = [

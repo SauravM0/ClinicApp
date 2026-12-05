@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { apiRequest } from '../../shared/api';
+import { apiRequest, rupees } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { parseRupeesToPaise } from '../../shared/ipd-workflows';
 import { PortalShell } from '../../shared/PortalShell';
@@ -28,6 +28,13 @@ export function InventoryView() {
   const [mrp, setMrp] = useState('');
   const [purchase, setPurchase] = useState('');
   const [quantity, setQuantity] = useState('1');
+  const [newSku, setNewSku] = useState('');
+  const [newGeneric, setNewGeneric] = useState('');
+  const [newBrand, setNewBrand] = useState('');
+  const [newHsn, setNewHsn] = useState('3004');
+  const [newTaxRule, setNewTaxRule] = useState('MED_RETAIL_5');
+  const [newSchedule, setNewSchedule] = useState<'OTC' | 'H' | 'H1' | 'X'>('OTC');
+  const [newReorder, setNewReorder] = useState('10');
 
   const canReceive = isPharmacyOperator(context?.role);
   const pharmacyEnabled = moduleEnabled('PHARMACY');
@@ -88,8 +95,40 @@ export function InventoryView() {
     });
   }
 
+  function handleAddSku(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!token || !canReceive) return;
+    void run(async () => {
+      const body = {
+        sku: newSku.trim().toUpperCase(),
+        generic_name: newGeneric.trim(),
+        brand_name: newBrand.trim(),
+        hsn_code: newHsn.trim(),
+        tax_rule_code: newTaxRule,
+        schedule_class: newSchedule,
+        reorder_level: Number(newReorder) || 0,
+      };
+      const idempotencyKey = getKey({ op: 'sku', ...body });
+      const created = await apiRequest<PharmacyItem>('/pharmacy/items', token, { body, idempotencyKey });
+      dropKey({ op: 'sku', ...body });
+      setNewSku('');
+      setNewGeneric('');
+      setNewBrand('');
+      await loadInventory();
+      setSku(created.sku);
+      setNotice(`Added pharmacy SKU ${created.sku} (${created.brand_name}).`);
+    });
+  }
+
   const itemBrandBySku = new Map(items.map(item => [item.sku, item.brand_name]));
   const today = istTodayDate();
+  const sellableBySku = new Map<string, number>();
+  for (const b of batches) {
+    if (!b.quarantined && shortIsoDate(b.expiry_date) > today) {
+      sellableBySku.set(b.sku, (sellableBySku.get(b.sku) ?? 0) + Number(b.qty_on_hand));
+    }
+  }
+  const lowStockSkus = items.filter(item => (sellableBySku.get(item.sku) ?? 0) <= (item.reorder_level ?? 0));
 
   return (
     <PortalShell
@@ -229,6 +268,7 @@ export function InventoryView() {
                       <th>Brand</th>
                       <th>Batch No</th>
                       <th>Expiry</th>
+                      <th>MRP</th>
                       <th>On Hand</th>
                       <th>Status</th>
                     </tr>
@@ -249,6 +289,7 @@ export function InventoryView() {
                           <td>{itemBrandBySku.get(batch.sku) ?? '—'}</td>
                           <td className="reference">{batch.batch_no}</td>
                           <td>{expiry}</td>
+                          <td>{batch.mrp_paise !== undefined ? rupees(batch.mrp_paise) : '—'}</td>
                           <td>{batch.qty_on_hand}</td>
                           <td>
                             <StatusPill value={status} label={status} />
@@ -260,6 +301,78 @@ export function InventoryView() {
                 </table>
               </div>
             )}
+          </section>
+
+          <section className="card">
+            <div className="card-title">
+              <h2>Reorder &amp; stock alerts</h2>
+              <span className="pill">{lowStockSkus.length} LOW</span>
+            </div>
+            {lowStockSkus.length === 0 ? (
+              <p className="muted">All active SKUs are above reorder thresholds.</p>
+            ) : (
+              <ul style={{ margin: 0, paddingLeft: '1.1rem' }}>
+                {lowStockSkus.map(item => (
+                  <li key={item.id}>
+                    <strong>{item.sku}</strong> ({item.brand_name}): {sellableBySku.get(item.sku) ?? 0} sellable (reorder level {item.reorder_level ?? 0})
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="card">
+            <div className="card-title">
+              <h2>Add pharmacy SKU</h2>
+              <span className="pill">CATALOG</span>
+            </div>
+            <form onSubmit={handleAddSku}>
+              <div className="field-row">
+                <label>
+                  SKU code
+                  <input value={newSku} onChange={e => setNewSku(e.target.value)} placeholder="SYN-AZITH-500" disabled={busy || !canReceive} required />
+                </label>
+                <label>
+                  Generic name
+                  <input value={newGeneric} onChange={e => setNewGeneric(e.target.value)} placeholder="Azithromycin" disabled={busy || !canReceive} required />
+                </label>
+              </div>
+              <div className="field-row">
+                <label>
+                  Brand name
+                  <input value={newBrand} onChange={e => setNewBrand(e.target.value)} placeholder="Azithral 500" disabled={busy || !canReceive} required />
+                </label>
+                <label>
+                  HSN code
+                  <input value={newHsn} onChange={e => setNewHsn(e.target.value)} disabled={busy || !canReceive} required />
+                </label>
+              </div>
+              <div className="field-row">
+                <label>
+                  Tax rule
+                  <select value={newTaxRule} onChange={e => setNewTaxRule(e.target.value)} disabled={busy || !canReceive}>
+                    <option value="MED_RETAIL_5">MED_RETAIL_5 (5% GST)</option>
+                    <option value="MED_LIFE_SAVING_0">MED_LIFE_SAVING_0 (0% GST)</option>
+                  </select>
+                </label>
+                <label>
+                  Schedule class
+                  <select value={newSchedule} onChange={e => setNewSchedule(e.target.value as 'OTC' | 'H' | 'H1' | 'X')} disabled={busy || !canReceive}>
+                    <option value="OTC">OTC</option>
+                    <option value="H">Schedule H</option>
+                    <option value="H1">Schedule H1</option>
+                    <option value="X">Schedule X</option>
+                  </select>
+                </label>
+                <label>
+                  Reorder level
+                  <input type="number" min={0} value={newReorder} onChange={e => setNewReorder(e.target.value)} disabled={busy || !canReceive} />
+                </label>
+              </div>
+              <button type="submit" disabled={busy || !canReceive}>
+                Add SKU to catalog
+              </button>
+            </form>
           </section>
         </div>
       )}

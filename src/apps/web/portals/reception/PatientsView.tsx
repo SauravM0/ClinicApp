@@ -37,6 +37,13 @@ export function PatientsView() {
   const [abha, setAbha] = useState('');
   const [temporary, setTemporary] = useState(false);
 
+  const [selectedPatient, setSelectedPatient] = useState<Patient | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDob, setEditDob] = useState('');
+  const [editGender, setEditGender] = useState<'unknown' | 'male' | 'female' | 'other'>('unknown');
+  const [editPhone, setEditPhone] = useState('');
+  const [editAbha, setEditAbha] = useState('');
+
   const loadPatients = useCallback(
     async (query: string, offset = 0, append = false) => {
       if (!token) return;
@@ -117,6 +124,42 @@ export function PatientsView() {
       } else {
         setNotice(`Registered ${created.name} (${created.uhid}).`);
       }
+    });
+  }
+
+  function handleInspectPatient(patientId: string) {
+    void run(async () => {
+      const detail = await apiRequest<Patient>(`/patients/${patientId}`, token);
+      setSelectedPatient(detail);
+      setEditName(detail.name);
+      setEditDob(detail.dob ?? '');
+      setEditGender((detail.gender as 'unknown' | 'male' | 'female' | 'other') ?? 'unknown');
+      setEditPhone(detail.phone ?? '');
+      setEditAbha(detail.abha ?? '');
+    });
+  }
+
+  function handleUpdatePatient(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedPatient) return;
+    void run(async () => {
+      const body: Record<string, unknown> = {
+        name: editName.trim(),
+        gender: editGender,
+        dob: editDob.trim() ? editDob.trim() : null,
+        dob_precision: editDob.trim() ? 'EXACT' : null,
+        phone: editPhone.trim() ? editPhone.trim() : null,
+        abha: editAbha.trim() ? editAbha.trim() : null,
+      };
+      const updated = await apiRequest<Patient>(`/patients/${selectedPatient.id}`, token, {
+        method: 'PUT',
+        body,
+        idempotencyKey: getKey({ id: selectedPatient.id, ...body }),
+      });
+      dropKey({ id: selectedPatient.id, ...body });
+      setSelectedPatient(updated);
+      await loadPatients(activeQuery, 0, false);
+      setNotice(`Updated demographics for ${updated.name} (${updated.uhid}).`);
     });
   }
 
@@ -272,6 +315,7 @@ export function PatientsView() {
                   <th>Gender</th>
                   <th>DOB</th>
                   <th>Precision</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -282,6 +326,16 @@ export function PatientsView() {
                     <td>{patient.gender}</td>
                     <td>{patient.dob ?? '—'}</td>
                     <td>{patient.dob_precision ?? '—'}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={busy}
+                        onClick={() => handleInspectPatient(patient.id)}
+                      >
+                        View / Edit
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -300,6 +354,61 @@ export function PatientsView() {
           }}
         />
       </section>
+
+      {selectedPatient && (
+        <section className="card bookings" aria-label="Selected patient details">
+          <div className="card-title">
+            <h2>
+              {selectedPatient.name} · {selectedPatient.uhid}
+            </h2>
+            <button type="button" className="secondary" onClick={() => setSelectedPatient(null)}>
+              Close
+            </button>
+          </div>
+          <p className="muted">
+            ABHA status: {selectedPatient.abha_verified ? 'Verified' : 'Unverified local capture'}
+          </p>
+          <form onSubmit={handleUpdatePatient}>
+            <div className="field-row">
+              <label>
+                Full name
+                <input value={editName} onChange={e => setEditName(e.target.value)} required maxLength={160} />
+              </label>
+              <label>
+                Gender
+                <select
+                  value={editGender}
+                  onChange={e => setEditGender(e.target.value as 'unknown' | 'male' | 'female' | 'other')}
+                >
+                  <option value="unknown">unknown</option>
+                  <option value="male">male</option>
+                  <option value="female">female</option>
+                  <option value="other">other</option>
+                </select>
+              </label>
+            </div>
+            <div className="field-row">
+              <label>
+                Date of birth
+                <input type="date" value={editDob} onChange={e => setEditDob(e.target.value)} />
+              </label>
+              <label>
+                Phone
+                <input value={editPhone} onChange={e => setEditPhone(e.target.value)} maxLength={16} />
+              </label>
+              <label>
+                ABHA (14 digits)
+                <input value={editAbha} onChange={e => setEditAbha(e.target.value)} maxLength={14} />
+              </label>
+            </div>
+            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+              <button type="submit" disabled={busy}>
+                Save demographics
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
     </PortalShell>
   );
 }

@@ -16,6 +16,7 @@
     "start:api": "node dist/apps/api/main.js",
     "start:web": "next start apps/web -p 3100",
     "setup": "node scripts/setup.mjs",
+    "seed:demo": "node scripts/seed-demo.mjs",
     "licenses": "node scripts/check-licenses.mjs"
   },
   "dependencies": {

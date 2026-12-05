@@ -7,6 +7,9 @@ export interface Patient {
   dob: string | null;
   gender: string;
   dob_precision?: string | null;
+  phone?: string | null;
+  abha?: string | null;
+  abha_verified?: boolean;
 }
 
 export interface Doctor {
@@ -17,7 +20,10 @@ export interface Doctor {
 
 export interface Appointment {
   id: string;
+  patient_id?: string;
+  doctor_id?: string;
   patient_name: string;
+  patient_uhid?: string;
   doctor_name: string;
   starts_at: string;
   ends_at: string;
@@ -34,6 +40,7 @@ export interface Audit {
 export interface Visit {
   id: string;
   patient_id: string;
+  appointment_id?: string | null;
   token_no: number;
   state: string;
   version: number;
@@ -112,6 +119,9 @@ export interface LabTest {
   name: string;
   tat_target_minutes: number;
   unit: string;
+  ref_range_text?: string | null;
+  critical_low?: number | null;
+  critical_high?: number | null;
 }
 
 export interface LabOrder {
@@ -123,6 +133,10 @@ export interface LabOrder {
   sla: string | null;
   result_value: number | null;
   result_text: string | null;
+  unit?: string;
+  ref_range_text?: string | null;
+  range_flag?: string | null;
+  sample_barcode?: string | null;
   is_critical: boolean;
   patient_name: string;
 }
@@ -139,8 +153,12 @@ export interface CriticalAlert {
 export interface PharmacyItem {
   id: string;
   sku: string;
+  generic_name?: string;
   brand_name: string;
+  hsn_code?: string;
+  tax_rule_code?: string;
   schedule_class: string;
+  reorder_level?: number;
 }
 
 export interface PharmacyBatch {
@@ -148,6 +166,8 @@ export interface PharmacyBatch {
   sku: string;
   batch_no: string;
   expiry_date: string;
+  mrp_paise?: number;
+  purchase_paise?: number;
   qty_on_hand: number;
   quarantined: boolean;
 }
@@ -316,4 +336,16 @@ export interface AnalyticsOverview {
   invoices: number;
   billed_paise: number;
   collected_paise: number;
+  outstanding_paise?: number;
+  revenue_by_type?: { invoice_type: string; count: number; billed_paise: number; collected_paise: number }[];
+  payments_by_method?: { method: string; total_paise: number }[];
+  patients_waiting?: number;
+  patients_in_consult?: number;
+  active_admissions?: number;
+  beds_available?: number;
+  beds_unavailable?: number;
+  overdue_lab_orders?: number;
+  open_critical_lab_alerts?: number;
+  active_staff?: number;
+  inactive_staff?: number;
 }

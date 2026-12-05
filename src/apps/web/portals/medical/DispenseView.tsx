@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { apiRequest } from '../../shared/api';
+import { apiRequest, rupees } from '../../shared/api';
 import { useClinicAuth } from '../../shared/auth';
 import { appendUniqueById, type ListPageMetadata } from '../../shared/list-pagination';
 import { PaginationBar } from '../../shared/PaginationBar';
@@ -25,7 +25,17 @@ interface DispenseResult {
   id: string;
   invoice_id: string;
   invoice_type: string;
+  subtotal_paise?: number;
+  tax_paise?: number;
+  total_paise?: number;
+  dispense_status?: string;
+  partial_items?: { sku: string; requested_quantity: number; dispensed_quantity: number; remaining_quantity: number }[];
   picks: DispensePick[];
+}
+
+interface SignedRxView {
+  signed: boolean;
+  medications: { display_name?: string; dose?: string; route?: string; frequency?: string; duration?: string; instructions?: string }[];
 }
 
 export function DispenseView() {
@@ -38,6 +48,8 @@ export function DispenseView() {
   const [sku, setSku] = useState('');
   const [quantity, setQuantity] = useState('1');
   const [address, setAddress] = useState('');
+  const [allowPartial, setAllowPartial] = useState(false);
+  const [signedRx, setSignedRx] = useState<SignedRxView | null>(null);
   const [lastResult, setLastResult] = useState<DispenseResult | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
 
@@ -71,6 +83,16 @@ export function DispenseView() {
       active = false;
     };
   }, [token, context, pharmacyEnabled, setError]);
+
+  useEffect(() => {
+    if (!token || !visitId || !pharmacyEnabled) {
+      setSignedRx(null);
+      return;
+    }
+    apiRequest<SignedRxView>(`/pharmacy/prescriptions?visit_id=${visitId}`, token)
+      .then(rx => setSignedRx(rx && Array.isArray(rx.medications) ? rx : null))
+      .catch(() => setSignedRx(null));
+  }, [token, visitId, pharmacyEnabled]);
 
   const handleLoadMoreVisits = useCallback(async () => {
     if (!token || visitPage?.nextOffset === null || visitPage?.nextOffset === undefined) return;
@@ -108,6 +130,7 @@ export function DispenseView() {
         patient_id: selectedVisit.patient_id,
         visit_id: selectedVisit.id,
         patient_address: patientAddress,
+        ...(allowPartial ? { allow_partial: true } : {}),
         items: [{ sku, quantity: qty }],
       };
       const idempotencyKey = getKey(body);
@@ -119,7 +142,12 @@ export function DispenseView() {
       setLastResult(result);
       setQuantity('1');
       setAddress('');
-      setNotice(`Dispensed ${qty} × ${sku} (${result.picks.length} FEFO batch pick(s)).`);
+      const pickedQty = result.picks.reduce((s, p) => s + p.quantity, 0);
+      setNotice(
+        result.dispense_status === 'PARTIAL'
+          ? `Partially dispensed ${pickedQty} × ${sku} (${result.picks.length} FEFO batch pick(s)).`
+          : `Dispensed ${pickedQty} × ${sku} (${result.picks.length} FEFO batch pick(s)).`,
+      );
     });
   }
 
@@ -221,16 +249,42 @@ export function DispenseView() {
                   required
                 />
               </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={allowPartial}
+                  onChange={e => setAllowPartial(e.target.checked)}
+                  disabled={busy || !canDispense}
+                />
+                Allow partial dispense if batch stock is below requested quantity
+              </label>
               <button type="submit" disabled={busy || !canDispense || !visitId || !sku}>
                 {busy ? 'Dispensing…' : 'Dispense stock'}
               </button>
             </form>
+            {signedRx && (
+              <div style={{ marginTop: '1rem', borderTop: '1px solid #e2e8f0', paddingTop: '0.75rem' }}>
+                <strong>Signed e-Prescription for selected visit</strong>
+                {!signedRx.signed || signedRx.medications.length === 0 ? (
+                  <p className="muted" style={{ marginBottom: 0 }}>No signed prescription medications for this visit.</p>
+                ) : (
+                  <ul style={{ margin: '0.4rem 0 0', paddingLeft: '1.1rem' }}>
+                    {signedRx.medications.map((m, idx) => (
+                      <li key={idx}>
+                        <strong>{m.display_name}</strong> · {m.dose} · {m.route} · {m.frequency} · {m.duration}
+                        {m.instructions ? ` (${m.instructions})` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="card">
             <div className="card-title">
               <h2>Last dispense picks</h2>
-              <span className="pill">AUDIT TRAIL</span>
+              <span className="pill">{lastResult?.dispense_status ?? 'AUDIT TRAIL'}</span>
             </div>
             <p className="muted">Batch allocations and linked pharmacy draft invoice from your latest dispense.</p>
             {!lastResult ? (
@@ -240,6 +294,12 @@ export function DispenseView() {
                 <p className="muted">
                   Dispense <span className="reference">{lastResult.id}</span> · Invoice{' '}
                   <span className="reference">{lastResult.invoice_id}</span>
+                  {lastResult.total_paise !== undefined && (
+                    <>
+                      {' '}· Subtotal {rupees(lastResult.subtotal_paise ?? 0)} + GST {rupees(lastResult.tax_paise ?? 0)} ={' '}
+                      <strong>{rupees(lastResult.total_paise)}</strong>
+                    </>
+                  )}
                 </p>
                 <div className="table-wrap">
                   <table>
